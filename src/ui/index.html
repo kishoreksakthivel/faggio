@@ -1,0 +1,985 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>faggio // AST Graph & Telemetry</title>
+<script>window.__FAGGIO_TOKEN__ = "__FAGGIO_SESSION_TOKEN__";</script>
+<style>
+  :root {
+    --bg: #0b0e0c;
+    --surface: #111613;
+    --card: #161d19;
+    --border: #1f2b24;
+    --green: #3ddc84;
+    --forest: #238636;
+    --text: #e3ede6;
+    --muted: #7f9487;
+    --dirty: #a3e635;
+    --warn: #eab308;
+    --err: #ef4444;
+    --font: ui-monospace, "Cascadia Code", "JetBrains Mono", "Fira Code", Consolas, monospace;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    height: 100%;
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--font);
+    font-size: 12px;
+    line-height: 1.45;
+    overflow: hidden;
+  }
+  button, select, input {
+    font-family: var(--font);
+    font-size: 12px;
+    color: var(--text);
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    outline: none;
+  }
+  button { cursor: pointer; padding: 5px 10px; transition: border-color .15s, background .15s; }
+  button:hover { border-color: var(--green); }
+  button.primary { background: var(--forest); border-color: var(--green); color: #f0fdf4; font-weight: 600; }
+  button.primary:hover { background: #2ea043; }
+  input:focus, select:focus { border-color: var(--green); }
+
+  .app {
+    display: grid;
+    grid-template-rows: 48px 1fr;
+    height: 100vh;
+  }
+
+  /* Header */
+  .topbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 0 14px;
+    background: var(--surface);
+    border-bottom: 1px solid var(--border);
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    font-weight: 700;
+    color: var(--green);
+    letter-spacing: 0.5px;
+    white-space: nowrap;
+  }
+  .brand-dot {
+    width: 8px; height: 8px; border-radius: 50%;
+    background: var(--green);
+    box-shadow: 0 0 8px var(--green);
+  }
+  .repo-controls {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+  }
+  #repoSelect {
+    max-width: 240px;
+    padding: 4px 8px;
+  }
+  .badges {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+  .badge {
+    padding: 2px 7px;
+    border-radius: 4px;
+    background: var(--card);
+    border: 1px solid var(--border);
+    color: var(--muted);
+    font-size: 11px;
+    white-space: nowrap;
+  }
+  .badge b { color: var(--text); font-weight: 600; }
+  .badge.dirty b, .badge.dirty { color: var(--dirty); border-color: rgba(163, 230, 53, 0.35); }
+  .tabs {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .tab {
+    background: transparent;
+    border-color: transparent;
+    color: var(--muted);
+    padding: 6px 10px;
+  }
+  .tab.active {
+    color: var(--green);
+    background: var(--card);
+    border-color: var(--border);
+    border-bottom: 2px solid var(--green);
+  }
+
+  /* Workspace columns */
+  .workspace {
+    display: grid;
+    grid-template-columns: 300px 1fr 370px;
+    min-height: 0;
+    overflow: hidden;
+  }
+  .rail, .inspector {
+    background: var(--surface);
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+    overflow: hidden;
+  }
+  .rail { border-right: 1px solid var(--border); }
+  .inspector { border-left: 1px solid var(--border); }
+  .center {
+    background: var(--bg);
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    min-height: 0;
+    overflow: hidden;
+  }
+
+  /* Left rail */
+  .rail-head {
+    padding: 10px;
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .search-wrap { position: relative; }
+  #searchInput {
+    width: 100%;
+    padding: 6px 28px 6px 9px;
+  }
+  .kbd-hint {
+    position: absolute; right: 7px; top: 6px;
+    color: var(--muted); font-size: 10px;
+    border: 1px solid var(--border);
+    padding: 0 4px; border-radius: 3px;
+  }
+  .pills {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+  }
+  .pill {
+    padding: 2px 7px;
+    font-size: 11px;
+    border-radius: 10px;
+    background: var(--card);
+    border: 1px solid var(--border);
+    color: var(--muted);
+  }
+  .pill.active {
+    color: var(--green);
+    border-color: var(--green);
+    background: rgba(61, 220, 132, 0.1);
+  }
+  .search-list {
+    flex: 1;
+    overflow-y: auto;
+    padding: 6px;
+  }
+  .hit-item {
+    padding: 7px 8px;
+    border: 1px solid transparent;
+    border-radius: 4px;
+    cursor: pointer;
+    margin-bottom: 4px;
+  }
+  .hit-item:hover { background: var(--card); border-color: var(--border); }
+  .hit-item.selected { background: var(--card); border-color: var(--green); }
+  .hit-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+  .hit-name { color: var(--text); font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .hit-kind { color: var(--green); font-size: 10px; text-transform: uppercase; }
+  .dirty-tag {
+    color: var(--dirty);
+    font-size: 10px;
+    border: 1px solid rgba(163, 230, 53, 0.4);
+    padding: 0 4px;
+    border-radius: 3px;
+  }
+  .hit-meta { color: var(--muted); font-size: 10px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin-top: 2px; }
+
+  /* Center views */
+  .view { display: none; flex: 1; flex-direction: column; min-height: 0; overflow: hidden; }
+  .view.active { display: flex; }
+  .toolbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 8px 12px;
+    background: var(--surface);
+    border-bottom: 1px solid var(--border);
+    flex-wrap: wrap;
+  }
+  .toolbar-group { display: flex; align-items: center; gap: 8px; }
+  .graph-stage {
+    flex: 1;
+    overflow: auto;
+    position: relative;
+    background:
+      radial-gradient(circle at 20px 20px, rgba(61, 220, 132, 0.05) 1px, transparent 0);
+    background-size: 24px 24px;
+  }
+  .empty-state {
+    padding: 40px 24px;
+    color: var(--muted);
+    text-align: center;
+  }
+  .empty-state strong { color: var(--green); display: block; margin-bottom: 6px; font-size: 13px; }
+
+  /* Telemetry dashboard */
+  .scroll-pad { flex: 1; overflow-y: auto; padding: 14px; display: flex; flex-direction: column; gap: 14px; }
+  .kpi-grid {
+    display: grid;
+    grid-template-columns: repeat(5, minmax(120px, 1fr));
+    gap: 10px;
+  }
+  .kpi-card {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 10px 12px;
+  }
+  .kpi-label { color: var(--muted); font-size: 10px; text-transform: uppercase; }
+  .kpi-val { color: var(--green); font-size: 20px; font-weight: 700; margin-top: 4px; }
+  .panel-card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 12px;
+  }
+  .panel-title {
+    color: var(--text);
+    font-weight: 600;
+    margin-bottom: 10px;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+  }
+  table { width: 100%; border-collapse: collapse; font-size: 11px; }
+  th, td {
+    text-align: left;
+    padding: 6px 8px;
+    border-bottom: 1px solid var(--border);
+    vertical-align: top;
+  }
+  th { color: var(--muted); font-weight: 600; text-transform: uppercase; font-size: 10px; }
+  .lvl-info { color: var(--green); }
+  .lvl-warn { color: var(--warn); }
+  .lvl-error { color: var(--err); }
+
+  /* Right Inspector */
+  .insp-head {
+    padding: 10px 12px;
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .insp-fqn { color: var(--green); font-weight: 700; word-break: break-all; }
+  .insp-loc { color: var(--muted); font-size: 11px; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .insp-body { flex: 1; overflow: auto; padding: 10px 12px; display: flex; flex-direction: column; gap: 10px; }
+  .code-box {
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    padding: 10px;
+    white-space: pre;
+    overflow-x: auto;
+    font-size: 11.5px;
+    color: var(--text);
+    line-height: 1.5;
+  }
+  .callee-item {
+    padding: 5px 7px;
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    cursor: pointer;
+    margin-bottom: 4px;
+  }
+  .callee-item:hover { border-color: var(--green); }
+  .callee-edge { color: var(--green); font-size: 10px; }
+  .callee-sig { color: var(--muted); font-size: 10.5px; margin-top: 2px; word-break: break-all; }
+</style>
+</head>
+<body>
+<div class="app">
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-dot"></span>
+      <span>faggio // ast-graph</span>
+    </div>
+    <div class="repo-controls">
+      <select id="repoSelect" title="Switch indexed repository"></select>
+      <div class="badges" id="statsBadges">
+        <span class="badge">sha: <b id="bSha">-</b></span>
+        <span class="badge">files: <b id="bFiles">0</b></span>
+        <span class="badge">symbols: <b id="bSymbols">0</b></span>
+        <span class="badge">edges: <b id="bEdges">0</b></span>
+        <span class="badge dirty">dirty: <b id="bDirty">0</b></span>
+      </div>
+    </div>
+    <div class="tabs">
+      <button class="tab active" data-view="graph">Graph Explorer</button>
+      <button class="tab" data-view="telemetry">Token Telemetry</button>
+      <button class="tab" data-view="logs">Event Logs</button>
+      <button class="primary" id="reindexBtn">Re-Index</button>
+    </div>
+  </header>
+
+  <div class="workspace">
+    <!-- Left Rail -->
+    <aside class="rail">
+      <div class="rail-head">
+        <div class="search-wrap">
+          <input id="searchInput" type="text" placeholder="Search symbols, routes, signatures..." />
+          <span class="kbd-hint">/</span>
+        </div>
+        <div class="pills" id="kindPills">
+          <button class="pill active" data-kind="">all</button>
+          <button class="pill" data-kind="xml_endpoint">xml_endpoint</button>
+          <button class="pill" data-kind="interface">interface</button>
+          <button class="pill" data-kind="class">class</button>
+          <button class="pill" data-kind="method">method</button>
+        </div>
+      </div>
+      <div class="search-list" id="searchList"></div>
+    </aside>
+
+    <!-- Center Views -->
+    <main class="center">
+      <!-- View 1: Swimlane Graph Explorer -->
+      <section class="view active" id="view-graph">
+        <div class="toolbar">
+          <div class="toolbar-group">
+            <span style="color:var(--muted)">Seed:</span>
+            <b id="traceSeedLabel" style="color:var(--green)">select a symbol</b>
+          </div>
+          <div class="toolbar-group">
+            <label style="color:var(--muted)">Dir</label>
+            <select id="traceDir">
+              <option value="both" selected>both</option>
+              <option value="down">down</option>
+              <option value="up">up</option>
+            </select>
+            <label style="color:var(--muted)">Hops</label>
+            <select id="traceHops">
+              <option value="1">1</option>
+              <option value="2" selected>2</option>
+              <option value="3">3</option>
+              <option value="4">4</option>
+              <option value="5">5</option>
+            </select>
+            <button id="traceRefreshBtn">Trace</button>
+          </div>
+        </div>
+        <div class="graph-stage" id="graphStage">
+          <div class="empty-state">
+            <strong>GitUp-Style Deterministic Swimlane Explorer</strong>
+            Use the left search rail (press <code>/</code>, <code>Up/Down</code>, <code>Enter</code>) to trace XML routes, contracts, concrete implementations, and uncommitted <code>[dirty]</code> edits.
+          </div>
+        </div>
+      </section>
+
+      <!-- View 2: Token Telemetry Dashboard -->
+      <section class="view" id="view-telemetry">
+        <div class="scroll-pad">
+          <div class="kpi-grid">
+            <div class="kpi-card"><div class="kpi-label">Raw Tokens</div><div class="kpi-val" id="kRawTok">0</div></div>
+            <div class="kpi-card"><div class="kpi-label">Served Tokens</div><div class="kpi-val" id="kServedTok">0</div></div>
+            <div class="kpi-card"><div class="kpi-label">% Saved</div><div class="kpi-val" id="kSavedPct">0.0%</div></div>
+            <div class="kpi-card"><div class="kpi-label">Avg Latency</div><div class="kpi-val" id="kAvgLat">0 µs</div></div>
+            <div class="kpi-card"><div class="kpi-label">Total Events</div><div class="kpi-val" id="kEvents">0</div></div>
+          </div>
+          <div class="panel-card">
+            <div class="panel-title">
+              <span>Per-Tool Raw vs. Served Tokens</span>
+              <span style="font-size:11px;color:var(--muted)">
+                <span style="color:#238636">■</span> Raw Tokens &nbsp;
+                <span style="color:#3ddc84">■</span> Served Tokens
+              </span>
+            </div>
+            <div id="telemetryChart"></div>
+          </div>
+          <div class="panel-card">
+            <div class="panel-title"><span>Recent Token-Saving Queries</span></div>
+            <table>
+              <thead>
+                <tr><th>Time</th><th>Source</th><th>Tool</th><th>Summary</th><th>Raw -> Served</th><th>Saved</th><th>Latency</th></tr>
+              </thead>
+              <tbody id="telemetryHistory"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- View 3: Event Logs Inspector -->
+      <section class="view" id="view-logs">
+        <div class="toolbar">
+          <div class="toolbar-group">
+            <div class="pills" id="logSourcePills">
+              <button class="pill active" data-src="">all</button>
+              <button class="pill" data-src="mcp">mcp</button>
+              <button class="pill" data-src="cli">cli</button>
+              <button class="pill" data-src="ui">ui</button>
+              <button class="pill" data-src="indexer">indexer</button>
+            </div>
+            <div class="pills" id="logLevelPills">
+              <button class="pill active" data-lvl="">all</button>
+              <button class="pill" data-lvl="info">info</button>
+              <button class="pill" data-lvl="warn">warn</button>
+              <button class="pill" data-lvl="error">error</button>
+            </div>
+          </div>
+          <div class="toolbar-group">
+            <input id="logTextFilter" type="text" placeholder="Filter text..." style="padding:4px 8px;width:160px;" />
+            <label style="display:flex;align-items:center;gap:4px;color:var(--muted);cursor:pointer;">
+              <input id="logAutoRefresh" type="checkbox" /> Auto (2s)
+            </label>
+            <button id="logRefreshBtn">Refresh</button>
+          </div>
+        </div>
+        <div class="scroll-pad">
+          <div class="panel-card">
+            <table>
+              <thead>
+                <tr><th>Time</th><th>Source</th><th>Level</th><th>Type</th><th>Summary</th><th>Bytes</th><th>Latency</th></tr>
+              </thead>
+              <tbody id="logsTableBody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <!-- Right Inspector Drawer -->
+    <aside class="inspector">
+      <div class="insp-head">
+        <div class="insp-fqn" id="inspFqn">No symbol selected</div>
+        <div class="insp-loc" id="inspLoc">Click any node or search hit to inspect</div>
+        <div style="display:flex;gap:6px;align-items:center;margin-top:4px;">
+          <button class="pill active" id="modeSliceBtn">Exact Source Slice</button>
+          <button class="pill" id="modeSkelBtn">AST Skeleton</button>
+          <span class="badge" id="inspReduction" style="margin-left:auto;">-</span>
+        </div>
+      </div>
+      <div class="insp-body">
+        <pre class="code-box" id="inspCode">// Select a symbol to view its exact disk byte slice or AST skeleton.</pre>
+        <div>
+          <div style="color:var(--muted);font-size:11px;margin-bottom:6px;text-transform:uppercase;">Outgoing Targets</div>
+          <div id="inspCallees"></div>
+        </div>
+      </div>
+    </aside>
+  </div>
+</div>
+
+<script>
+(() => {
+  const TOKEN = window.__FAGGIO_TOKEN__ || "";
+  const state = {
+    repos: [],
+    repoHash: "",
+    hits: [],
+    selectedIdx: -1,
+    kindFilter: "",
+    activeView: "graph",
+    traceSeed: "",
+    traceData: null,
+    inspData: null,
+    inspMode: "slice",
+    logSource: "",
+    logLevel: "",
+    logsCache: [],
+    logTimer: null
+  };
+
+  async function api(url, opts = {}) {
+    const headers = Object.assign({}, opts.headers || {}, { "X-Faggio-Token": TOKEN });
+    const res = await fetch(url, Object.assign({}, opts, { headers }));
+    if (!res.ok) {
+      const txt = await res.text();
+      throw new Error(`${res.status}: ${txt}`);
+    }
+    return res.json();
+  }
+
+  function esc(str) {
+    return String(str ?? "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
+  function fmtTime(ts) {
+    if (!ts) return "-";
+    return new Date(ts * 1000).toLocaleTimeString();
+  }
+
+  async function loadRepos() {
+    const data = await api("/api/repos");
+    state.repos = data.repos || [];
+    const sel = document.getElementById("repoSelect");
+    sel.innerHTML = "";
+    if (!state.repos.length) {
+      sel.innerHTML = "<option value=''>No repos registered</option>";
+      return;
+    }
+    state.repos.forEach(r => {
+      const opt = document.createElement("option");
+      opt.value = r.repo_hash;
+      const tail = r.root_path.split(/[\\/]/).filter(Boolean).slice(-2).join("/");
+      opt.textContent = `${tail} (${r.repo_hash.slice(0, 8)})`;
+      sel.appendChild(opt);
+    });
+    if (!state.repoHash || !state.repos.some(r => r.repo_hash === state.repoHash)) {
+      state.repoHash = state.repos[0].repo_hash;
+    }
+    sel.value = state.repoHash;
+    await refreshRepoContext();
+  }
+
+  async function refreshRepoContext() {
+    if (!state.repoHash) return;
+    await Promise.all([loadStats(), runSearch(), refreshActiveView()]);
+  }
+
+  async function loadStats() {
+    if (!state.repoHash) return;
+    const st = await api(`/api/stats?repo=${encodeURIComponent(state.repoHash)}`);
+    document.getElementById("bSha").textContent = st.head_sha ? st.head_sha.slice(0, 8) : "no-git";
+    document.getElementById("bFiles").textContent = st.file_count;
+    document.getElementById("bSymbols").textContent = st.symbol_count;
+    document.getElementById("bEdges").textContent = st.edge_count;
+    document.getElementById("bDirty").textContent = st.dirty_files;
+    renderTelemetry(st.telemetry);
+  }
+
+  async function runSearch() {
+    if (!state.repoHash) return;
+    const q = document.getElementById("searchInput").value.trim() || "a";
+    const params = new URLSearchParams({ repo: state.repoHash, query: q, limit: "40" });
+    if (state.kindFilter) params.set("kind", state.kindFilter);
+    const data = await api(`/api/search?${params.toString()}`);
+    state.hits = data.hits || [];
+    state.selectedIdx = state.hits.length ? 0 : -1;
+    renderSearchList();
+  }
+
+  function renderSearchList() {
+    const box = document.getElementById("searchList");
+    if (!state.hits.length) {
+      box.innerHTML = "<div class='empty-state'>No matching symbols.</div>";
+      return;
+    }
+    box.innerHTML = state.hits.map((h, i) => `
+      <div class="hit-item ${i === state.selectedIdx ? "selected" : ""}" data-idx="${i}">
+        <div class="hit-top">
+          <span class="hit-name">${esc(h.short_name)}</span>
+          <span style="display:flex;gap:4px;align-items:center;">
+            ${h.is_dirty ? "<span class='dirty-tag'>[dirty]</span>" : ""}
+            <span class="hit-kind">${esc(h.kind)}</span>
+          </span>
+        </div>
+        <div class="hit-meta">${esc(h.fqn)}</div>
+        <div class="hit-meta">${esc(h.rel_path)}:${h.start_line}</div>
+      </div>
+    `).join("");
+    box.querySelectorAll(".hit-item").forEach(el => {
+      el.addEventListener("click", () => {
+        state.selectedIdx = Number(el.dataset.idx);
+        renderSearchList();
+        const hit = state.hits[state.selectedIdx];
+        if (hit) selectAndTrace(hit.fqn);
+      });
+    });
+  }
+
+  async function selectAndTrace(fqn) {
+    state.traceSeed = fqn;
+    document.getElementById("traceSeedLabel").textContent = fqn;
+    switchView("graph");
+    await Promise.all([runTrace(fqn), inspectSymbol(fqn)]);
+  }
+
+  async function runTrace(fqn) {
+    if (!state.repoHash || !fqn) return;
+    const dir = document.getElementById("traceDir").value;
+    const hops = document.getElementById("traceHops").value;
+    const params = new URLSearchParams({ repo: state.repoHash, fqn, direction: dir, hops });
+    const data = await api(`/api/trace?${params.toString()}`);
+    state.traceData = data;
+    renderSwimlaneGraph(data);
+  }
+
+  function renderSwimlaneGraph(data) {
+    const stage = document.getElementById("graphStage");
+    const nodes = data.nodes || [];
+    const edges = data.edges || [];
+    if (!nodes.length) {
+      stage.innerHTML = "<div class='empty-state'><strong>No graph nodes found</strong>Try increasing hops or selecting a different symbol.</div>";
+      return;
+    }
+
+    const laneTitles = [
+      "XML Routes",
+      "Contracts (Interfaces / Base)",
+      "Concrete Classes & Methods",
+      "Uncommitted [dirty] Overlay"
+    ];
+    const laneCols = [[], [], [], []];
+    nodes.forEach(n => {
+      const lane = Math.max(0, Math.min(3, Number(n.lane ?? 2)));
+      laneCols[lane].push(n);
+    });
+
+    const colW = 260, colGap = 44, padX = 24, headerH = 44, nodeW = 228, nodeH = 56, rowGap = 24;
+    const maxRows = Math.max(1, ...laneCols.map(c => c.length));
+    const svgW = Math.max(1140, padX * 2 + 4 * colW + 3 * colGap);
+    const svgH = Math.max(420, headerH + 24 + maxRows * (nodeH + rowGap) + 30);
+
+    const pos = new Map();
+    laneCols.forEach((col, laneIdx) => {
+      const colX = padX + laneIdx * (colW + colGap);
+      col.forEach((n, rowIdx) => {
+        const x = colX + (colW - nodeW) / 2;
+        const y = headerH + 20 + rowIdx * (nodeH + rowGap);
+        pos.set(n.fqn, { x, y, cx: x + nodeW / 2, cy: y + nodeH / 2, node: n });
+      });
+    });
+
+    let svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${svgW}" height="${svgH}" style="display:block;">`;
+    // Lane backgrounds & rails
+    laneTitles.forEach((title, idx) => {
+      const lx = padX + idx * (colW + colGap);
+      const railX = lx + colW / 2;
+      const accent = idx === 3 ? "#a3e635" : "#3ddc84";
+      svg += `<rect x="${lx}" y="10" width="${colW}" height="${svgH - 20}" rx="6" fill="#111613" stroke="#1f2b24" />`;
+      svg += `<line x1="${railX}" y1="${headerH}" x2="${railX}" y2="${svgH - 18}" stroke="#1f2b24" stroke-dasharray="4 4" />`;
+      svg += `<text x="${lx + 12}" y="30" fill="${accent}" font-size="11" font-weight="700">${esc(title)}</text>`;
+    });
+
+    // Cubic Bezier edges
+    edges.forEach((e, idx) => {
+      const a = pos.get(e.source_fqn);
+      const b = pos.get(e.target_fqn);
+      if (!a || !b) return;
+      const sameCol = Math.abs(a.x - b.x) < 10;
+      const x1 = sameCol ? a.x + nodeW : (a.x < b.x ? a.x + nodeW : a.x);
+      const y1 = a.cy;
+      const x2 = sameCol ? b.x + nodeW : (a.x < b.x ? b.x : b.x + nodeW);
+      const y2 = b.cy;
+      const dx = sameCol ? 55 : Math.max(50, Math.abs(x2 - x1) * 0.5);
+      const c1x = sameCol ? x1 + dx : (a.x < b.x ? x1 + dx : x1 - dx);
+      const c2x = sameCol ? x2 + dx : (a.x < b.x ? x2 - dx : x2 + dx);
+      const stroke = e.is_dirty ? "#a3e635" : (e.edge_type === "XML_MAPS_TO" ? "#3ddc84" : "#238636");
+      svg += `<path d="M ${x1} ${y1} C ${c1x} ${y1}, ${c2x} ${y2}, ${x2} ${y2}" fill="none" stroke="${stroke}" stroke-width="1.8" opacity="0.88" />`;
+      svg += `<circle cx="${x2}" cy="${y2}" r="3.2" fill="${stroke}" />`;
+      const mx = (x1 + c1x + c2x + x2) / 4;
+      const my = (y1 + y2) / 2 + ((idx % 2 === 0) ? -6 : 10);
+      svg += `<rect x="${mx - 36}" y="${my - 9}" width="72" height="14" rx="3" fill="#0b0e0c" stroke="#1f2b24" />`;
+      svg += `<text x="${mx}" y="${my + 1}" text-anchor="middle" fill="${e.is_dirty ? "#a3e635" : "#7f9487"}" font-size="9">${esc(e.edge_type)}</text>`;
+    });
+
+    // Nodes
+    pos.forEach(({ x, y, node }) => {
+      const isSeed = node.fqn === data.seed_fqn;
+      const stroke = node.is_dirty ? "#a3e635" : (isSeed ? "#3ddc84" : "#1f2b24");
+      const sw = isSeed || node.is_dirty ? 2 : 1.2;
+      svg += `<g class="graph-node" data-fqn="${esc(node.fqn)}" style="cursor:pointer">`;
+      svg += `<rect x="${x}" y="${y}" width="${nodeW}" height="${nodeH}" rx="5" fill="#161d19" stroke="${stroke}" stroke-width="${sw}" />`;
+      svg += `<text x="${x + 10}" y="${y + 19}" fill="${node.is_dirty ? "#a3e635" : "#e3ede6"}" font-size="11.5" font-weight="700">${esc(trunc(node.short_name, 22))}</text>`;
+      svg += `<text x="${x + nodeW - 8}" y="${y + 18}" text-anchor="end" fill="#3ddc84" font-size="9.5">${esc(node.kind)}${node.is_dirty ? " [dirty]" : ""}</text>`;
+      svg += `<text x="${x + 10}" y="${y + 36}" fill="#7f9487" font-size="9.5">${esc(trunc(node.fqn, 31))}</text>`;
+      svg += `<text x="${x + 10}" y="${y + 49}" fill="#7f9487" font-size="9">${esc(trunc(node.rel_path, 26))}:${node.start_line}</text>`;
+      svg += `</g>`;
+    });
+    svg += "</svg>";
+    stage.innerHTML = svg;
+
+    stage.querySelectorAll(".graph-node").forEach(g => {
+      g.addEventListener("click", () => inspectSymbol(g.dataset.fqn));
+    });
+  }
+
+  function trunc(s, max) {
+    return s && s.length > max ? s.slice(0, max - 1) + "…" : (s || "");
+  }
+
+  async function inspectSymbol(fqn) {
+    if (!state.repoHash || !fqn) return;
+    const params = new URLSearchParams({
+      repo: state.repoHash, fqn, callees: "true", skeleton: "true"
+    });
+    const data = await api(`/api/symbol?${params.toString()}`);
+    state.inspData = data;
+    renderInspector();
+  }
+
+  function renderInspector() {
+    const data = state.inspData;
+    const fqnEl = document.getElementById("inspFqn");
+    const locEl = document.getElementById("inspLoc");
+    const redEl = document.getElementById("inspReduction");
+    const codeEl = document.getElementById("inspCode");
+    const calEl = document.getElementById("inspCallees");
+
+    if (!data || !data.slices || !data.slices.length) {
+      fqnEl.textContent = "Symbol not found";
+      locEl.textContent = "-";
+      redEl.textContent = "-";
+      codeEl.textContent = "// No source slice available.";
+      calEl.innerHTML = "";
+      return;
+    }
+
+    const slice = data.slices[0];
+    const skel = data.skeleton;
+    fqnEl.innerHTML = `${esc(slice.fqn)} ${slice.is_dirty ? "<span class='dirty-tag'>[dirty]</span>" : ""}`;
+    locEl.textContent = `${slice.rel_path}:${slice.start_line}..${slice.end_line} (${slice.kind})`;
+
+    if (state.inspMode === "skeleton" && skel) {
+      codeEl.textContent = skel.skeleton_text;
+      redEl.textContent = `-${skel.reduction_pct.toFixed(1)}% tok`;
+    } else {
+      codeEl.textContent = slice.source_text;
+      const fileBytes = skel ? skel.raw_bytes : slice.source_text.length;
+      const pct = fileBytes > 0 ? ((fileBytes - slice.source_text.length) / fileBytes) * 100 : 0;
+      redEl.textContent = `${pct.toFixed(1)}% vs file`;
+    }
+
+    if (!slice.callees || !slice.callees.length) {
+      calEl.innerHTML = "<div style='color:var(--muted)'>No outgoing edges.</div>";
+    } else {
+      calEl.innerHTML = slice.callees.map(c => `
+        <div class="callee-item" data-fqn="${esc(c.resolved_fqn || c.target_ref)}">
+          <div class="callee-edge">${esc(c.edge_type)} (conf=${c.confidence}) -> ${esc(c.resolved_fqn || c.target_ref)}</div>
+          <div class="callee-sig">${esc(c.signature || "external target")}</div>
+        </div>
+      `).join("");
+      calEl.querySelectorAll(".callee-item").forEach(el => {
+        el.addEventListener("click", () => {
+          if (el.dataset.fqn) selectAndTrace(el.dataset.fqn);
+        });
+      });
+    }
+  }
+
+  function renderTelemetry(t) {
+    if (!t) return;
+    document.getElementById("kRawTok").textContent = t.total_raw_tokens.toLocaleString();
+    document.getElementById("kServedTok").textContent = t.total_served_tokens.toLocaleString();
+    document.getElementById("kSavedPct").textContent = `${t.overall_reduction_pct.toFixed(1)}%`;
+    document.getElementById("kAvgLat").textContent = `${Math.round(t.avg_latency_us)} µs`;
+    document.getElementById("kEvents").textContent = t.total_events;
+
+    const chart = document.getElementById("telemetryChart");
+    const tools = t.by_tool || [];
+    if (!tools.length) {
+      chart.innerHTML = "<div style='color:var(--muted)'>No telemetry recorded yet. Run queries or index operations.</div>";
+    } else {
+      const maxTok = Math.max(10, ...tools.map(x => Math.max(x.total_raw_tokens, x.total_served_tokens)));
+      const w = 680, h = 210, padL = 55, padB = 34, plotW = w - 80, plotH = h - 55;
+      const groupW = plotW / tools.length;
+      let svg = `<svg viewBox="0 0 ${w} ${h}" width="100%" height="${h}">`;
+      svg += `<line x1="${padL}" y1="15" x2="${padL}" y2="${15 + plotH}" stroke="#1f2b24" />`;
+      svg += `<line x1="${padL}" y1="${15 + plotH}" x2="${w - 20}" y2="${15 + plotH}" stroke="#1f2b24" />`;
+      tools.forEach((tool, i) => {
+        const gx = padL + i * groupW + groupW * 0.18;
+        const bw = Math.min(28, groupW * 0.28);
+        const rh = (tool.total_raw_tokens / maxTok) * plotH;
+        const sh = (tool.total_served_tokens / maxTok) * plotH;
+        const baseY = 15 + plotH;
+        svg += `<rect x="${gx}" y="${baseY - rh}" width="${bw}" height="${Math.max(2, rh)}" fill="#238636" rx="2" />`;
+        svg += `<rect x="${gx + bw + 4}" y="${baseY - sh}" width="${bw}" height="${Math.max(2, sh)}" fill="#3ddc84" rx="2" />`;
+        svg += `<text x="${gx + bw}" y="${baseY + 15}" text-anchor="middle" fill="#e3ede6" font-size="10">${esc(tool.event_type)}</text>`;
+        svg += `<text x="${gx + bw}" y="${baseY + 27}" text-anchor="middle" fill="#7f9487" font-size="9">-${tool.reduction_pct.toFixed(0)}%</text>`;
+      });
+      svg += "</svg>";
+      chart.innerHTML = svg;
+    }
+
+    const tbody = document.getElementById("telemetryHistory");
+    const recents = t.recent_token_events || [];
+    tbody.innerHTML = recents.map(e => {
+      const rawT = Math.floor(e.raw_bytes / 4);
+      const srvT = Math.floor(e.served_bytes / 4);
+      const pct = e.raw_bytes > 0 ? (((e.raw_bytes - e.served_bytes) / e.raw_bytes) * 100).toFixed(1) : "0.0";
+      return `<tr>
+        <td>${esc(fmtTime(e.ts_unix))}</td>
+        <td>${esc(e.source)}</td>
+        <td>${esc(e.event_type)}</td>
+        <td>${esc(e.summary)}</td>
+        <td>${rawT} -> ${srvT} tok</td>
+        <td style="color:var(--green)">${pct}%</td>
+        <td>${e.latency_us} µs</td>
+      </tr>`;
+    }).join("");
+  }
+
+  async function loadLogs() {
+    if (!state.repoHash) return;
+    const params = new URLSearchParams({ repo: state.repoHash, limit: "200" });
+    if (state.logSource) params.set("source", state.logSource);
+    if (state.logLevel) params.set("level", state.logLevel);
+    const data = await api(`/api/logs?${params.toString()}`);
+    state.logsCache = data.events || [];
+    renderLogsTable();
+  }
+
+  function renderLogsTable() {
+    const q = document.getElementById("logTextFilter").value.trim().toLowerCase();
+    const rows = state.logsCache.filter(e =>
+      !q || e.summary.toLowerCase().includes(q) || e.event_type.toLowerCase().includes(q)
+    );
+    document.getElementById("logsTableBody").innerHTML = rows.map(e => `
+      <tr>
+        <td>${esc(fmtTime(e.ts_unix))}</td>
+        <td>${esc(e.source)}</td>
+        <td class="lvl-${esc(e.level)}">${esc(e.level)}</td>
+        <td>${esc(e.event_type)}</td>
+        <td>${esc(e.summary)}</td>
+        <td>${e.raw_bytes} / ${e.served_bytes}</td>
+        <td>${e.latency_us} µs</td>
+      </tr>
+    `).join("");
+  }
+
+  function switchView(viewName) {
+    state.activeView = viewName;
+    document.querySelectorAll(".tab").forEach(btn => {
+      btn.classList.toggle("active", btn.dataset.view === viewName);
+    });
+    document.querySelectorAll(".view").forEach(sec => {
+      sec.classList.toggle("active", sec.id === `view-${viewName}`);
+    });
+    refreshActiveView();
+  }
+
+  async function refreshActiveView() {
+    if (state.activeView === "telemetry") await loadStats();
+    if (state.activeView === "logs") await loadLogs();
+  }
+
+  // Event wiring
+  document.getElementById("repoSelect").addEventListener("change", e => {
+    state.repoHash = e.target.value;
+    refreshRepoContext();
+  });
+
+  document.querySelectorAll(".tab").forEach(btn => {
+    btn.addEventListener("click", () => switchView(btn.dataset.view));
+  });
+
+  document.getElementById("reindexBtn").addEventListener("click", async () => {
+    if (!state.repoHash) return;
+    await api(`/api/index?repo=${encodeURIComponent(state.repoHash)}`, { method: "POST" });
+    await refreshRepoContext();
+  });
+
+  document.getElementById("searchInput").addEventListener("input", () => runSearch());
+
+  document.querySelectorAll("#kindPills .pill").forEach(p => {
+    p.addEventListener("click", () => {
+      document.querySelectorAll("#kindPills .pill").forEach(x => x.classList.remove("active"));
+      p.classList.add("active");
+      state.kindFilter = p.dataset.kind;
+      runSearch();
+    });
+  });
+
+  document.getElementById("traceRefreshBtn").addEventListener("click", () => {
+    if (state.traceSeed) runTrace(state.traceSeed);
+  });
+  document.getElementById("traceDir").addEventListener("change", () => {
+    if (state.traceSeed) runTrace(state.traceSeed);
+  });
+  document.getElementById("traceHops").addEventListener("change", () => {
+    if (state.traceSeed) runTrace(state.traceSeed);
+  });
+
+  document.getElementById("modeSliceBtn").addEventListener("click", () => {
+    state.inspMode = "slice";
+    document.getElementById("modeSliceBtn").classList.add("active");
+    document.getElementById("modeSkelBtn").classList.remove("active");
+    renderInspector();
+  });
+  document.getElementById("modeSkelBtn").addEventListener("click", () => {
+    state.inspMode = "skeleton";
+    document.getElementById("modeSkelBtn").classList.add("active");
+    document.getElementById("modeSliceBtn").classList.remove("active");
+    renderInspector();
+  });
+
+  document.querySelectorAll("#logSourcePills .pill").forEach(p => {
+    p.addEventListener("click", () => {
+      document.querySelectorAll("#logSourcePills .pill").forEach(x => x.classList.remove("active"));
+      p.classList.add("active");
+      state.logSource = p.dataset.src;
+      loadLogs();
+    });
+  });
+  document.querySelectorAll("#logLevelPills .pill").forEach(p => {
+    p.addEventListener("click", () => {
+      document.querySelectorAll("#logLevelPills .pill").forEach(x => x.classList.remove("active"));
+      p.classList.add("active");
+      state.logLevel = p.dataset.lvl;
+      loadLogs();
+    });
+  });
+  document.getElementById("logTextFilter").addEventListener("input", renderLogsTable);
+  document.getElementById("logRefreshBtn").addEventListener("click", loadLogs);
+  document.getElementById("logAutoRefresh").addEventListener("change", e => {
+    if (state.logTimer) clearInterval(state.logTimer);
+    state.logTimer = null;
+    if (e.target.checked) {
+      state.logTimer = setInterval(() => {
+        if (state.activeView === "logs") loadLogs();
+      }, 2000);
+    }
+  });
+
+  // Keyboard shortcuts: / focuses search, Up/Down navigates results, Enter traces selected
+  document.addEventListener("keydown", e => {
+    const activeEl = document.activeElement;
+    const isInput = activeEl && (activeEl.tagName === "INPUT" || activeEl.tagName === "TEXTAREA");
+    if (e.key === "/" && !isInput) {
+      e.preventDefault();
+      const si = document.getElementById("searchInput");
+      si.focus();
+      si.select();
+      return;
+    }
+    if (!state.hits.length) return;
+    if (e.key === "ArrowDown") {
+      e.preventDefault();
+      state.selectedIdx = Math.min(state.hits.length - 1, state.selectedIdx + 1);
+      renderSearchList();
+    } else if (e.key === "ArrowUp") {
+      e.preventDefault();
+      state.selectedIdx = Math.max(0, state.selectedIdx - 1);
+      renderSearchList();
+    } else if (e.key === "Enter" && activeEl && (activeEl.id === "searchInput" || !isInput)) {
+      e.preventDefault();
+      const hit = state.hits[state.selectedIdx];
+      if (hit) selectAndTrace(hit.fqn);
+    }
+  });
+
+  loadRepos().catch(err => console.error("faggio UI init failed:", err));
+})();
+</script>
+</body>
+</html>
