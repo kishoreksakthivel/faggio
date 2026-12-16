@@ -28,6 +28,7 @@ use crate::store::{
 
 const INDEX_HTML: &str = include_str!("ui/index.html");
 const TOKEN_PLACEHOLDER: &str = "__FAGGIO_SESSION_TOKEN__";
+const VERSION_PLACEHOLDER: &str = "__FAGGIO_VERSION__";
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_BODY_BYTES: usize = 1024 * 1024;
 
@@ -350,7 +351,9 @@ pub fn handle_http_request(
         if req.method != "GET" {
             return HttpResponse::json_error(405, "Method Not Allowed", "Expected GET");
         }
-        let html = INDEX_HTML.replace(TOKEN_PLACEHOLDER, session_token);
+        let html = INDEX_HTML
+            .replace(TOKEN_PLACEHOLDER, session_token)
+            .replace(VERSION_PLACEHOLDER, env!("CARGO_PKG_VERSION"));
         return HttpResponse::html(200, "OK", html);
     }
 
@@ -1815,6 +1818,8 @@ public class Chain {
         let resp = handle_http_request(&store_handle, &token, &req);
         assert_eq!(resp.status, 200);
         let html = resp.body_text().expect("utf8 html");
+        assert!(html.contains(&format!("v{}", env!("CARGO_PKG_VERSION"))));
+        assert!(!html.contains(VERSION_PLACEHOLDER));
 
         for expected in [
             "modeSwimlaneBtn",

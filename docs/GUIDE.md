@@ -62,6 +62,7 @@ if ($current -notlike "*$env:USERPROFILE\bin*") {
 ```bash
 faggio --help
 faggio --version
+# Expected version: faggio 1.2.0
 ```
 
 You should see the nine subcommands: `index`, `repos`, `skeleton`, `search`, `symbol`, `trace`, `mcp`, `ui`, and `logs`.
@@ -88,7 +89,7 @@ faggio index /path/to/repo --ignore generated --ignore vendor/legacy
 faggio index /path/to/repo --full
 ```
 
-`faggio index` prints the canonical repository path, 16-character `repo_hash`, cache SQLite `db_path`, indexing mode (`git_diff`, `hash_diff`, or `full`), elapsed milliseconds, parsed/deleted/unchanged counts, symbol/edge counts, and per-language file totals.
+`faggio index` prints the canonical repository path, 16-character `repo_hash`, cache SQLite `db_path`, indexing mode (`git_diff`, `hash_diff`, or `full`), elapsed milliseconds, parsed/deleted/unchanged counts, symbol/edge counts, and per-language file totals. On each indexing commit (`git_diff`, `hash_diff`, or `full`), `faggio` also runs a transactional post-index SQL pass computing `fan_in`, `fan_out`, and `is_entrypoint` (`1` for `XML_MAPS_TO` targets) and promoting `CALLS` edges to `MUTATES_PARAM` when passed arguments match mutated callee parameters.
 
 Custom `--ignore` entries are stored in `registry.json` and reused by subsequent queries and overlays. Note that adding new `--ignore` patterns triggers a `hash_diff` walk on that run so newly excluded paths are cleanly removed.
 
@@ -142,7 +143,7 @@ faggio symbol com.acme.web.ChargeServlet.doPost --repo .
 faggio symbol doPost --callees --repo .
 ```
 
-Reads exact `start_byte..end_byte` ranges directly from disk (preserving both `\r\n` and `\n` line endings) without loading unrelated code.
+Reads exact `start_byte..end_byte` ranges directly from disk (preserving both `\r\n` and `\n` line endings) without loading unrelated code. In MCP responses (`faggio_symbol`), methods with extracted behavioral attributes include a compact summary line ahead of the source slice (for example `effects=DB_IO,HTTP_OUT mutates=arg0,this.status transforms=OrderRequest->Receipt fan_in=3 fan_out=4`), omitting any empty or zero fields to minimize tokens.
 
 ### Tracing Multi-Hop Dependencies (`faggio trace`)
 
@@ -157,7 +158,7 @@ faggio trace StripePayment.charge --direction up --hops 4 --repo .
 faggio trace PaymentInterface.charge --repo .
 ```
 
-`faggio trace` traverses the merged baseline + `[dirty]` overlay graph across `XML_MAPS_TO`, `CALLS`, `IMPLEMENTS`, `EXTENDS`, `FIELD_TYPE`, and hop-1 class `MEMBER` links, bounded cleanly between `1` and `5` hops without infinite loops on recursive calls.
+`faggio trace` traverses the merged baseline + `[dirty]` overlay graph across `XML_MAPS_TO`, `CALLS`, `MUTATES_PARAM`, `WRITES_FIELD`, `IMPLEMENTS`, `EXTENDS`, `FIELD_TYPE`, and hop-1 class `MEMBER` links, bounded cleanly between `1` and `5` hops without infinite loops on recursive calls.
 
 ### Inspecting Telemetry & Event Logs (`faggio logs`)
 
@@ -176,7 +177,7 @@ faggio logs . --level warn --limit 20
 faggio ui . --port 7842
 ```
 
-See [docs/UI_GUIDE.md](UI_GUIDE.md) for full details on using the web explorer.
+Starts the hardened offline web UI featuring both the **Swimlane Trace** view and the Neo4j-style interactive **Behavioral Graph** explorer (`/api/graph`). See [docs/UI_GUIDE.md](UI_GUIDE.md) for full details on using the web explorer.
 
 ---
 
@@ -187,7 +188,7 @@ Running `faggio mcp` starts a synchronous JSON-RPC 2.0 server over `stdin`/`stdo
 Available MCP tools:
 1. `faggio_skeleton` — File/directory AST/XML skeletons or token statistics (`path`, optional `stats_only`).
 2. `faggio_search` — Hybrid FTS5 + dirty-overlay symbol search (`query`, optional `kind`, `limit`, `path`).
-3. `faggio_symbol` — Exact disk source slices with optional callee/target signatures (`fqn`, optional `callees`, `path`).
+3. `faggio_symbol` — Exact disk source slices with optional callee/target signatures (`fqn`, optional `callees`, `min_confidence`, `path`), plus compact behavioral metadata (`effects`, `mutates`, `transforms`, `fan_in`, `fan_out`) when non-empty.
 4. `faggio_trace` — Multi-hop `up`/`down`/`both` call, inheritance, and `web.xml` dispatch trace (`fqn`, optional `direction`, `hops`, `path`).
 5. `faggio_index` — On-demand incremental (`git_diff` / `hash_diff`) or `--full` re-index (`path`, `full`, `ignore`).
 
@@ -266,7 +267,7 @@ When exploring Java or XML (`web.xml`) codebases where the `faggio` MCP server i
 1. Run `faggio_search` to locate routes, interfaces, classes, or methods instead of broad directory globs.
 2. Run `faggio_skeleton` before opening unfamiliar large `.java` or `.xml` files so you inspect structure without wasting tokens on implementation bodies.
 3. Run `faggio_trace` (with `direction: "up" | "down" | "both"`, `hops: 2..5`) to trace `web.xml` URL patterns to servlets/filters, interface contracts, concrete implementations, and call chains (including uncommitted `[dirty]` edits).
-4. Run `faggio_symbol` with `callees: true` to fetch exact source bytes only for the target class/method you need to modify, along with one-line signatures of its callees.
+4. Run `faggio_symbol` with `callees: true` to fetch exact source bytes only for the target class/method you need to modify, along with compact behavioral fields (`effects`, `mutates`, `transforms`, `fan_in`, `fan_out`) and one-line signatures of its callees.
 5. Run `faggio_index` only if you want to commit new baseline ignores or checkpoint incremental changes after major branch switches (`faggio_search`/`faggio_symbol`/`faggio_trace` auto-index on cold start).
 ```
 
