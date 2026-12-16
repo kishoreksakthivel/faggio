@@ -10,6 +10,16 @@ use crate::error::FaggioError;
 use crate::lang::java::JavaSupport;
 use crate::lang::xml::XmlSupport;
 
+/// Line span metadata for a symbol rendered inside a [`SkeletonResult`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SkeletonSymbolSpan {
+    pub fqn: String,
+    pub short_name: String,
+    pub kind: String,
+    pub start_line: usize,
+    pub end_line: usize,
+}
+
 /// Output of skeletonizing a single source file.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SkeletonResult {
@@ -22,6 +32,8 @@ pub struct SkeletonResult {
     pub est_skeleton_tokens: usize,
     pub reduction_pct: f64,
     pub has_parse_errors: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub symbols: Vec<SkeletonSymbolSpan>,
 }
 
 impl SkeletonResult {
@@ -53,7 +65,14 @@ impl SkeletonResult {
             est_skeleton_tokens,
             reduction_pct,
             has_parse_errors,
+            symbols: Vec::new(),
         }
+    }
+
+    /// Attaches 1-indexed symbol line spans to this skeleton result.
+    pub fn with_symbols(mut self, symbols: Vec<SkeletonSymbolSpan>) -> Self {
+        self.symbols = symbols;
+        self
     }
 }
 

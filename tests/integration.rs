@@ -12,10 +12,12 @@ use faggio::lang::java::JavaSupport;
 use faggio::lang::xml::XmlSupport;
 use faggio::store;
 use faggio::{
-    canonical_root, generate_session_token, generate_skeletons, generate_skeletons_with_telemetry,
-    handle_http_request, index_repository, load_telemetry_summary, query_events, read_symbol,
-    repo_hash, search_symbols, serve_mcp, trace_impact, walk_repo, CacheStore, FaggioError,
-    HttpRequest, LanguageRegistry, LanguageSupport, TraceDirection, WalkOptions,
+    build_hot_overlay_with_head, canonical_root, generate_session_token, generate_skeletons,
+    generate_skeletons_with_telemetry, handle_http_request, index_repository,
+    load_telemetry_summary, query_events, read_symbol, read_symbol_with_options, repo_hash,
+    search_symbols, search_symbols_with_options, serve_mcp, trace_impact,
+    trace_impact_with_options, walk_repo, CacheStore, FaggioError, HttpRequest, LanguageRegistry,
+    LanguageSupport, TraceDirection, WalkOptions,
 };
 
 #[test]
@@ -262,9 +264,11 @@ public class OrderService {
     assert_eq!(res.language, "java");
     assert_eq!(res.est_raw_tokens, res.raw_bytes / 4);
     assert_eq!(res.est_skeleton_tokens, res.skeleton_bytes / 4);
+    // Grouped section headers + 1-indexed L-tags add fixed metadata overhead on this small
+    // 86-line fixture (~67-68% reduction here vs >85% on large real-world classes).
     assert!(
-        res.reduction_pct > 70.0,
-        "expected >70% reduction, got {:.2}%:\n{}",
+        res.reduction_pct > 65.0,
+        "expected >65% reduction, got {:.2}%:\n{}",
         res.reduction_pct,
         res.skeleton_text
     );
@@ -619,7 +623,10 @@ fn full_index_extracts_java_and_web_xml_graph_symbols_and_edges() {
     )
     .expect("search endpoint");
     assert_eq!(endpoint_hits.len(), 1);
-    assert_eq!(endpoint_hits[0].fqn, "web.xml:ChargeServlet:/charge");
+    assert_eq!(
+        endpoint_hits[0].fqn,
+        "web/WEB-INF/web.xml:ChargeServlet:/charge"
+    );
 
     // Check EXTENDS, IMPLEMENTS, FIELD_TYPE, CALLS, and XML_MAPS_TO edges in SQLite
     let edge_exists = |src_fqn: &str, target_ref: &str, edge_type: &str, min_conf: i32| -> bool {
@@ -666,19 +673,19 @@ fn full_index_extracts_java_and_web_xml_graph_symbols_and_edges() {
         70
     ));
     assert!(edge_exists(
-        "web.xml:ChargeServlet:/charge",
+        "web/WEB-INF/web.xml:ChargeServlet:/charge",
         "com.acme.web.ChargeServlet",
         "XML_MAPS_TO",
         100
     ));
     assert!(edge_exists(
-        "web.xml:AuthFilter:/api/*",
+        "web/WEB-INF/web.xml:AuthFilter:/api/*",
         "com.acme.web.AuthFilter",
         "XML_MAPS_TO",
         100
     ));
     assert!(edge_exists(
-        "web.xml:listener:com.acme.web.StartupListener",
+        "web/WEB-INF/web.xml:listener:com.acme.web.StartupListener",
         "com.acme.web.StartupListener",
         "XML_MAPS_TO",
         100
@@ -1039,7 +1046,7 @@ public class CycleProbe {
     assert!(up.iter().any(|h| {
         h.hop == 3
             && h.edge_type == "XML_MAPS_TO"
-            && h.target_fqn == "web.xml:ChargeServlet:/charge"
+            && h.target_fqn == "web/WEB-INF/web.xml:ChargeServlet:/charge"
     }));
 
     // Mutual recursion (ping -> pong -> ping) must terminate cleanly within bounded hops
@@ -1090,7 +1097,7 @@ fn uncommitted_method_edit_shadows_sqlite_across_search_symbol_and_trace() {
         .expect("read meta")
         .expect("sha present");
 
-    // Uncommitted working-tree edit: rename doPost -> handleChargeRequest and add call to AuditService
+    // Uncommitted working-tree edit: rename doPost -> doGet and add call to AuditService
     fs::write(
         root.join("src/com/acme/web/ChargeServlet.java"),
         r#"package com.acme.web;
@@ -1102,7 +1109,7 @@ public class ChargeServlet {
     private PaymentInterface gateway;
     private AuditService audit;
 
-    public void handleChargeRequest(String accountId, int cents, boolean retry) {
+    public void doGet(String accountId, int cents, boolean retry) {
         audit.recordAudit(accountId);
         gateway.charge(accountId, cents);
     }
@@ -1116,17 +1123,14 @@ public class ChargeServlet {
         &report.repo.root_path,
         &report.repo.db_path,
         &report.repo.custom_ignores,
-        "handleChargeRequest",
+        "doGet",
         Some("method"),
         10,
     )
-    .expect("search handleChargeRequest");
+    .expect("search doGet");
     assert_eq!(dirty_hits.len(), 1);
     assert!(dirty_hits[0].is_dirty);
-    assert_eq!(
-        dirty_hits[0].fqn,
-        "com.acme.web.ChargeServlet.handleChargeRequest"
-    );
+    assert_eq!(dirty_hits[0].fqn, "com.acme.web.ChargeServlet.doGet");
     assert!(dirty_hits[0].signature.contains("boolean retry"));
 
     let stale_hits = search_symbols(
@@ -1145,7 +1149,7 @@ public class ChargeServlet {
         &report.repo.root_path,
         &report.repo.db_path,
         &report.repo.custom_ignores,
-        "com.acme.web.ChargeServlet.handleChargeRequest",
+        "com.acme.web.ChargeServlet.doGet",
         true,
     )
     .expect("read dirty symbol");
@@ -1180,13 +1184,13 @@ public class ChargeServlet {
     assert!(down.iter().any(|h| {
         h.hop == 1
             && h.edge_type == "XML_MAPS_TO"
-            && h.target_fqn == "com.acme.web.ChargeServlet.handleChargeRequest"
+            && h.target_fqn == "com.acme.web.ChargeServlet.doGet"
             && h.is_dirty
     }));
     assert!(down.iter().any(|h| {
         h.hop == 2
             && h.edge_type == "CALLS"
-            && h.source_fqn == "com.acme.web.ChargeServlet.handleChargeRequest"
+            && h.source_fqn == "com.acme.web.ChargeServlet.doGet"
             && h.target_fqn == "com.acme.audit.AuditService.recordAudit"
             && h.is_dirty
     }));
@@ -1666,6 +1670,10 @@ import com.acme.payment.PaymentInterface;
 public class ChargeServlet {
     private PaymentInterface gateway;
 
+    public void doPost(String accountId, int cents) {
+        processPayment(accountId, cents);
+    }
+
     public void processPayment(String accountId, int cents) {
         gateway.charge(accountId, cents);
     }
@@ -1993,6 +2001,10 @@ import com.acme.payment.PaymentInterface;
 public class ChargeServlet {
     private PaymentInterface gateway;
 
+    public void doPost(String accountId, int cents) {
+        processPayment(accountId, cents);
+    }
+
     public void processPayment(String accountId, int cents) {
         gateway.charge(accountId, cents);
     }
@@ -2016,7 +2028,9 @@ public class ChargeServlet {
     assert!(!edges.is_empty());
 
     assert!(nodes.iter().any(|n| {
-        n["fqn"] == "web.xml:ChargeServlet:/charge" && n["lane"] == 0 && n["is_dirty"] == false
+        n["fqn"] == "web/WEB-INF/web.xml:ChargeServlet:/charge"
+            && n["lane"] == 0
+            && n["is_dirty"] == false
     }));
     assert!(nodes.iter().any(|n| {
         n["fqn"] == "com.acme.web.ChargeServlet.processPayment"
@@ -2059,4 +2073,1593 @@ public class ChargeServlet {
     let stats_after_json: serde_json::Value =
         serde_json::from_slice(&stats_after.body).expect("stats after");
     assert_eq!(stats_after_json["dirty_files"], 0);
+}
+
+fn build_multi_webapp_project(root: &Path) {
+    fs::create_dir_all(root.join("src/com/acme/auth")).expect("auth dir");
+    fs::create_dir_all(root.join("appA/WEB-INF")).expect("appA dir");
+    fs::create_dir_all(root.join("appB/WEB-INF")).expect("appB dir");
+
+    fs::write(
+        root.join("src/com/acme/auth/AuthorizationFilter.java"),
+        r#"package com.acme.auth;
+
+public class AuthorizationFilter {
+    public void doFilter(String req) {
+        verifyToken(req);
+    }
+
+    private void verifyToken(String req) {
+        System.out.println(req);
+    }
+}
+"#,
+    )
+    .expect("write AuthorizationFilter.java");
+
+    let web_xml = r#"<web-app>
+    <listener>
+        <listener-class>com.acme.auth.StartupListener</listener-class>
+    </listener>
+    <filter>
+        <filter-name>AuthorizationFilter</filter-name>
+        <filter-class>com.acme.auth.AuthorizationFilter</filter-class>
+    </filter>
+    <filter-mapping>
+        <filter-name>AuthorizationFilter</filter-name>
+        <url-pattern>/*</url-pattern>
+    </filter-mapping>
+</web-app>
+"#;
+    fs::write(root.join("appA/WEB-INF/web.xml"), web_xml).expect("write appA web.xml");
+    fs::write(root.join("appB/WEB-INF/web.xml"), web_xml).expect("write appB web.xml");
+}
+
+#[test]
+fn multi_webapp_web_xml_keys_do_not_collide_in_search_and_trace_up() {
+    let cache_dir = TempDir::new().expect("cache dir");
+    let repo_dir = TempDir::new().expect("repo dir");
+    let root = repo_dir.path();
+
+    build_multi_webapp_project(root);
+
+    let store_handle = CacheStore::with_base_dir(cache_dir.path());
+    let report = index_repository(&store_handle, root, &[], true).expect("index multi-webapp");
+    assert_eq!(report.file_count, 3);
+
+    // Search returns both distinct webapp mappings rather than overwriting/colliding
+    let filter_hits = search_symbols(
+        &report.repo.root_path,
+        &report.repo.db_path,
+        &[],
+        "AuthorizationFilter",
+        Some("xml_endpoint"),
+        20,
+    )
+    .expect("search xml_endpoint");
+    let fqns: HashSet<&str> = filter_hits.iter().map(|h| h.fqn.as_str()).collect();
+    assert_eq!(fqns.len(), 2);
+    assert!(fqns.contains("appA/WEB-INF/web.xml:AuthorizationFilter:/*"));
+    assert!(fqns.contains("appB/WEB-INF/web.xml:AuthorizationFilter:/*"));
+
+    let listener_hits = search_symbols(
+        &report.repo.root_path,
+        &report.repo.db_path,
+        &[],
+        "StartupListener",
+        Some("xml_listener"),
+        20,
+    )
+    .expect("search xml_listener");
+    let listener_fqns: HashSet<&str> = listener_hits.iter().map(|h| h.fqn.as_str()).collect();
+    assert_eq!(listener_fqns.len(), 2);
+    assert!(listener_fqns.contains("appA/WEB-INF/web.xml:listener:com.acme.auth.StartupListener"));
+    assert!(listener_fqns.contains("appB/WEB-INF/web.xml:listener:com.acme.auth.StartupListener"));
+
+    // Trace --direction up from AuthorizationFilter.doFilter returns both webapp routes
+    let up = trace_impact(
+        &report.repo.root_path,
+        &report.repo.db_path,
+        &[],
+        "com.acme.auth.AuthorizationFilter.doFilter",
+        TraceDirection::Up,
+        2,
+    )
+    .expect("trace up");
+    let up_targets: HashSet<&str> = up
+        .iter()
+        .filter(|h| h.edge_type == "XML_MAPS_TO")
+        .map(|h| h.target_fqn.as_str())
+        .collect();
+    assert_eq!(up_targets.len(), 2);
+    assert!(up_targets.contains("appA/WEB-INF/web.xml:AuthorizationFilter:/*"));
+    assert!(up_targets.contains("appB/WEB-INF/web.xml:AuthorizationFilter:/*"));
+}
+
+#[test]
+fn multi_webapp_dirty_xml_overlay_shadows_only_edited_webapp() {
+    let cache_dir = TempDir::new().expect("cache dir");
+    let repo_dir = TempDir::new().expect("repo dir");
+    let root = repo_dir.path();
+
+    build_multi_webapp_project(root);
+    init_git_repo_and_commit(root, "initial multi-webapp");
+
+    let store_handle = CacheStore::with_base_dir(cache_dir.path());
+    let report = index_repository(&store_handle, root, &[], false).expect("index git multi-webapp");
+
+    // Dirty edit to appA/WEB-INF/web.xml changes /* -> /v2/*; appB stays clean
+    fs::write(
+        root.join("appA/WEB-INF/web.xml"),
+        r#"<web-app>
+    <filter>
+        <filter-name>AuthorizationFilter</filter-name>
+        <filter-class>com.acme.auth.AuthorizationFilter</filter-class>
+    </filter>
+    <filter-mapping>
+        <filter-name>AuthorizationFilter</filter-name>
+        <url-pattern>/v2/*</url-pattern>
+    </filter-mapping>
+</web-app>
+"#,
+    )
+    .expect("dirty edit appA web.xml");
+
+    let hits = search_symbols(
+        &report.repo.root_path,
+        &report.repo.db_path,
+        &[],
+        "AuthorizationFilter",
+        Some("xml_endpoint"),
+        20,
+    )
+    .expect("search after dirty xml edit");
+    assert_eq!(hits.len(), 2);
+
+    let app_a = hits
+        .iter()
+        .find(|h| h.rel_path == "appA/WEB-INF/web.xml")
+        .expect("appA hit");
+    assert_eq!(app_a.fqn, "appA/WEB-INF/web.xml:AuthorizationFilter:/v2/*");
+    assert!(app_a.is_dirty);
+
+    let app_b = hits
+        .iter()
+        .find(|h| h.rel_path == "appB/WEB-INF/web.xml")
+        .expect("appB hit");
+    assert_eq!(app_b.fqn, "appB/WEB-INF/web.xml:AuthorizationFilter:/*");
+    assert!(!app_b.is_dirty);
+
+    // Upward trace sees dirty appA /v2/* and clean appB /* without stale appA /*
+    let up = trace_impact(
+        &report.repo.root_path,
+        &report.repo.db_path,
+        &[],
+        "com.acme.auth.AuthorizationFilter.doFilter",
+        TraceDirection::Up,
+        2,
+    )
+    .expect("trace up dirty xml");
+    let up_targets: HashSet<&str> = up.iter().map(|h| h.target_fqn.as_str()).collect();
+    assert!(up_targets.contains("appA/WEB-INF/web.xml:AuthorizationFilter:/v2/*"));
+    assert!(up_targets.contains("appB/WEB-INF/web.xml:AuthorizationFilter:/*"));
+    assert!(!up_targets.contains("appA/WEB-INF/web.xml:AuthorizationFilter:/*"));
+}
+
+#[test]
+fn xml_maps_to_restricts_method_edges_to_lifecycle_entry_points() {
+    let cache_dir = TempDir::new().expect("cache dir");
+    let repo_dir = TempDir::new().expect("repo dir");
+    let root = repo_dir.path();
+
+    fs::create_dir_all(root.join("src/com/acme/web")).expect("web dir");
+    fs::create_dir_all(root.join("web/WEB-INF")).expect("WEB-INF dir");
+
+    fs::write(
+        root.join("src/com/acme/web/OrderServlet.java"),
+        r#"package com.acme.web;
+
+public class OrderServlet {
+    public OrderServlet() {}
+
+    public void init() {}
+
+    public void doGet(String req) {
+        formatReceipt(req);
+    }
+
+    public void doPost(String req) {
+        validatePayload(req);
+    }
+
+    private void validatePayload(String req) {
+        System.out.println(req);
+    }
+
+    public String formatReceipt(String req) {
+        return req;
+    }
+}
+"#,
+    )
+    .expect("write OrderServlet.java");
+
+    fs::write(
+        root.join("src/com/acme/web/RequestFilter.java"),
+        r#"package com.acme.web;
+
+public class RequestFilter {
+    public void doFilter(String req) {
+        checkHeader(req);
+    }
+
+    private void checkHeader(String req) {}
+}
+"#,
+    )
+    .expect("write RequestFilter.java");
+
+    fs::write(
+        root.join("web/WEB-INF/web.xml"),
+        r#"<web-app>
+    <filter>
+        <filter-name>RequestFilter</filter-name>
+        <filter-class>com.acme.web.RequestFilter</filter-class>
+    </filter>
+    <filter-mapping>
+        <filter-name>RequestFilter</filter-name>
+        <url-pattern>/orders/*</url-pattern>
+    </filter-mapping>
+    <servlet>
+        <servlet-name>OrderServlet</servlet-name>
+        <servlet-class>com.acme.web.OrderServlet</servlet-class>
+    </servlet>
+    <servlet-mapping>
+        <servlet-name>OrderServlet</servlet-name>
+        <url-pattern>/orders</url-pattern>
+    </servlet-mapping>
+</web-app>
+"#,
+    )
+    .expect("write web.xml");
+
+    let store_handle = CacheStore::with_base_dir(cache_dir.path());
+    let report = index_repository(&store_handle, root, &[], true).expect("index lifecycle");
+
+    // Hop 1 downstream from /orders links XML_MAPS_TO to class + lifecycle methods only
+    let hop1 = trace_impact(
+        &report.repo.root_path,
+        &report.repo.db_path,
+        &[],
+        "web/WEB-INF/web.xml:OrderServlet:/orders",
+        TraceDirection::Down,
+        1,
+    )
+    .expect("trace hop 1");
+    let hop1_targets: HashSet<&str> = hop1.iter().map(|h| h.target_fqn.as_str()).collect();
+    assert!(hop1_targets.contains("com.acme.web.OrderServlet"));
+    assert!(hop1_targets.contains("com.acme.web.OrderServlet.doPost"));
+    assert!(hop1_targets.contains("com.acme.web.OrderServlet.doGet"));
+    assert!(hop1_targets.contains("com.acme.web.OrderServlet.init"));
+    assert!(!hop1_targets.contains("com.acme.web.OrderServlet.validatePayload"));
+    assert!(!hop1_targets.contains("com.acme.web.OrderServlet.formatReceipt"));
+    assert!(!hop1_targets.contains("com.acme.web.OrderServlet.OrderServlet"));
+
+    // Hop 2 reaches private helpers via CALLS from doPost/doGet
+    let hop2 = trace_impact(
+        &report.repo.root_path,
+        &report.repo.db_path,
+        &[],
+        "web/WEB-INF/web.xml:OrderServlet:/orders",
+        TraceDirection::Down,
+        2,
+    )
+    .expect("trace hop 2");
+    assert!(hop2.iter().any(|h| {
+        h.hop == 2
+            && h.edge_type == "CALLS"
+            && h.source_fqn == "com.acme.web.OrderServlet.doPost"
+            && h.target_fqn == "com.acme.web.OrderServlet.validatePayload"
+    }));
+
+    // Direct downstream trace from class OrderServlet still reaches private helpers via MEMBER
+    let class_down = trace_impact(
+        &report.repo.root_path,
+        &report.repo.db_path,
+        &[],
+        "com.acme.web.OrderServlet",
+        TraceDirection::Down,
+        1,
+    )
+    .expect("trace class down");
+    assert!(class_down.iter().any(|h| {
+        h.edge_type == "MEMBER" && h.target_fqn == "com.acme.web.OrderServlet.validatePayload"
+    }));
+
+    // Filter mapping links doFilter, not checkHeader
+    let filter_hop1 = trace_impact(
+        &report.repo.root_path,
+        &report.repo.db_path,
+        &[],
+        "web/WEB-INF/web.xml:RequestFilter:/orders/*",
+        TraceDirection::Down,
+        1,
+    )
+    .expect("trace filter hop 1");
+    let filter_targets: HashSet<&str> = filter_hop1.iter().map(|h| h.target_fqn.as_str()).collect();
+    assert!(filter_targets.contains("com.acme.web.RequestFilter.doFilter"));
+    assert!(!filter_targets.contains("com.acme.web.RequestFilter.checkHeader"));
+}
+
+#[test]
+fn object_methods_skipped_min_confidence_filters_and_budget_caps_fanout() {
+    // 1. JavaSupport skips name-only (<100) CALLS edges for java.lang.Object methods
+    let java = JavaSupport;
+    let obj_src = r#"package com.acme.noise;
+
+public class ObjectNoise {
+    public void run(ObjectNoise typed) {
+        var unknown = typed.getClass();
+        untracked.equals(typed);
+        untracked.hashCode();
+        untracked.toString();
+        untracked.clone();
+        untracked.finalize();
+        untracked.notify();
+        untracked.notifyAll();
+        untracked.wait();
+        untracked.getClass();
+        typed.toString();
+        untracked.domainFetch();
+        unknown.equals(typed);
+    }
+
+    public String toString() {
+        return "ObjectNoise";
+    }
+}
+"#;
+    let graph = java
+        .extract_graph("src/com/acme/noise/ObjectNoise.java", obj_src.as_bytes())
+        .expect("extract_graph");
+
+    let run_calls: Vec<(&str, i32)> = graph
+        .edges
+        .iter()
+        .filter(|e| e.source_fqn == "com.acme.noise.ObjectNoise.run" && e.edge_type == "CALLS")
+        .map(|e| (e.target_ref.as_str(), e.confidence))
+        .collect();
+    for obj_method in [
+        "equals",
+        "hashCode",
+        "toString",
+        "clone",
+        "finalize",
+        "notify",
+        "notifyAll",
+        "wait",
+        "getClass",
+    ] {
+        assert!(
+            !run_calls
+                .iter()
+                .any(|(target, conf)| *target == obj_method && *conf < 100),
+            "expected low-conf {obj_method} to be skipped, got {run_calls:?}"
+        );
+    }
+    assert!(run_calls.contains(&("com.acme.noise.ObjectNoise.toString", 100)));
+    assert!(run_calls.contains(&("domainFetch", 70)));
+
+    // 2. Default min_confidence=85 filters confidence-70 edges in trace & symbol(callees: true),
+    //    while explicit min_confidence=70 includes them; verify MCP schema & soft ~12 KB budget.
+    let cache_dir = TempDir::new().expect("cache dir");
+    let repo_dir = TempDir::new().expect("repo dir");
+    let root = repo_dir.path();
+    fs::create_dir_all(root.join("src/com/acme/fan")).expect("fan dir");
+
+    let mut target_methods = String::new();
+    let mut hub_calls = String::new();
+    for i in 0..220 {
+        target_methods.push_str(&format!(
+            "    public void m{i:03}(String longSignatureParameterNameForBudgetVerification) {{}}\n"
+        ));
+        hub_calls.push_str(&format!("        t.m{i:03}(\"x\");\n"));
+    }
+
+    fs::write(
+        root.join("src/com/acme/fan/TargetService.java"),
+        format!(
+            "package com.acme.fan;\n\npublic class TargetService {{\n{target_methods}    public void domainFetch() {{}}\n    public boolean equals(Object o) {{ return false; }}\n    public String toString() {{ return \"\"; }}\n}}\n"
+        ),
+    )
+    .expect("write TargetService.java");
+
+    fs::write(
+        root.join("src/com/acme/fan/HubCaller.java"),
+        format!(
+            "package com.acme.fan;\n\npublic class HubCaller {{\n    public void callLowConfOnly() {{\n        untypedReceiver.domainFetch();\n    }}\n    public void callFanOut(TargetService t) {{\n{hub_calls}    }}\n}}\n"
+        ),
+    )
+    .expect("write HubCaller.java");
+
+    let store_handle = CacheStore::with_base_dir(cache_dir.path());
+    let report = index_repository(&store_handle, root, &[], true).expect("index fanout");
+
+    // Also inject synthetic confidence-70 equals/toString edges in SQLite to ensure runtime
+    // min_confidence filtering blocks legacy/pre-indexed low-conf Object edges by default.
+    {
+        let conn = store::open_db(&report.repo.db_path).expect("open db");
+        let caller_id: i64 = conn
+            .query_row(
+                "SELECT id FROM symbols WHERE fqn = 'com.acme.fan.HubCaller.callLowConfOnly'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("caller_id");
+        for obj_m in ["equals", "toString"] {
+            conn.execute(
+                "INSERT OR IGNORE INTO edges (source_id, target_ref, edge_type, confidence) VALUES (?1, ?2, 'CALLS', 70)",
+                rusqlite::params![caller_id, obj_m],
+            )
+            .expect("insert synthetic conf-70 edge");
+        }
+    }
+
+    // Default trace (min_confidence=85) filters out conf-70 edges; explicit min_confidence=70 includes them
+    let trace_default = trace_impact(
+        &report.repo.root_path,
+        &report.repo.db_path,
+        &[],
+        "com.acme.fan.HubCaller.callLowConfOnly",
+        TraceDirection::Down,
+        1,
+    )
+    .expect("default trace");
+    assert!(trace_default.is_empty());
+
+    let trace_low = trace_impact_with_options(
+        &report.repo.root_path,
+        &report.repo.db_path,
+        &[],
+        "com.acme.fan.HubCaller.callLowConfOnly",
+        TraceDirection::Down,
+        1,
+        70,
+        None,
+    )
+    .expect("low conf trace");
+    let low_targets: HashSet<&str> = trace_low
+        .hops
+        .iter()
+        .map(|h| h.target_fqn.as_str())
+        .collect();
+    assert!(low_targets.contains("com.acme.fan.TargetService.domainFetch"));
+    assert!(low_targets.contains("com.acme.fan.TargetService.equals"));
+    assert!(low_targets.contains("com.acme.fan.TargetService.toString"));
+
+    // Default read_symbol(callees=true) filters conf-70 edges; explicit min_confidence=70 returns them
+    let sym_default = read_symbol(
+        &report.repo.root_path,
+        &report.repo.db_path,
+        &[],
+        "com.acme.fan.HubCaller.callLowConfOnly",
+        true,
+    )
+    .expect("default symbol");
+    assert!(sym_default[0].callees.is_empty());
+
+    let sym_low = read_symbol_with_options(
+        &report.repo.root_path,
+        &report.repo.db_path,
+        &[],
+        "com.acme.fan.HubCaller.callLowConfOnly",
+        true,
+        70,
+        None,
+    )
+    .expect("low conf symbol");
+    assert!(sym_low.slices[0]
+        .callees
+        .iter()
+        .any(|c| c.target_ref == "domainFetch" && c.confidence == 70));
+    assert!(sym_low.slices[0]
+        .callees
+        .iter()
+        .any(|c| c.target_ref == "equals" && c.confidence == 70));
+
+    // Verify MCP tools/list description + min_confidence defaults + ~12 KB soft budget truncation
+    let root_str = root.to_string_lossy().into_owned();
+    let mcp_reqs = [
+        serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }),
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "faggio_trace",
+                "arguments": { "fqn": "com.acme.fan.HubCaller.callLowConfOnly", "direction": "down", "hops": 1, "path": root_str }
+            }
+        }),
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "faggio_trace",
+                "arguments": { "fqn": "com.acme.fan.HubCaller.callLowConfOnly", "direction": "down", "hops": 1, "min_confidence": 70, "path": root_str }
+            }
+        }),
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "faggio_trace",
+                "arguments": { "fqn": "com.acme.fan.HubCaller.callFanOut", "direction": "down", "hops": 2, "path": root_str }
+            }
+        }),
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {
+                "name": "faggio_symbol",
+                "arguments": { "fqn": "com.acme.fan.HubCaller.callFanOut", "callees": true, "path": root_str }
+            }
+        }),
+    ];
+    let mut mcp_in = Vec::new();
+    for r in &mcp_reqs {
+        mcp_in.extend_from_slice(serde_json::to_string(r).unwrap().as_bytes());
+        mcp_in.push(b'\n');
+    }
+    let mut mcp_out = Vec::new();
+    serve_mcp(&store_handle, std::io::Cursor::new(mcp_in), &mut mcp_out).expect("serve_mcp");
+    let resps: Vec<serde_json::Value> = String::from_utf8(mcp_out)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(resps.len(), 5);
+
+    let tools = resps[0]["result"]["tools"].as_array().unwrap();
+    let sym_tool = tools.iter().find(|t| t["name"] == "faggio_symbol").unwrap();
+    assert!(sym_tool["description"]
+        .as_str()
+        .unwrap()
+        .contains("callees defaults to false; keep false unless you specifically need high-confidence outgoing calls"));
+    let trace_tool = tools.iter().find(|t| t["name"] == "faggio_trace").unwrap();
+    assert_eq!(
+        trace_tool["inputSchema"]["properties"]["min_confidence"]["default"],
+        85
+    );
+
+    let trace_def_text = resps[1]["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(trace_def_text.contains("No trace paths found"));
+
+    let trace_70_text = resps[2]["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(trace_70_text.contains("TargetService.equals"));
+    assert!(trace_70_text.contains("TargetService.domainFetch"));
+
+    let trace_budget_text = resps[3]["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(trace_budget_text.len() < 15_000);
+    assert!(trace_budget_text.contains("... [truncated:"));
+    assert!(trace_budget_text.contains("edges omitted"));
+    assert!(!trace_budget_text.contains("truncated to 16,000 chars"));
+
+    let sym_budget_text = resps[4]["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(sym_budget_text.len() > 12_000 && sym_budget_text.len() < 16_000);
+    assert!(sym_budget_text.contains("... [truncated:"));
+    assert!(sym_budget_text.contains("edges omitted"));
+    assert!(!sym_budget_text.contains("truncated to 16,000 chars"));
+}
+
+#[test]
+fn out_of_root_and_unindexed_path_filters_return_diagnostic_hint() {
+    let cache_dir = TempDir::new().expect("cache dir");
+    let parent_dir = TempDir::new().expect("parent dir");
+    let repo_a = parent_dir.path().join("repoA");
+    let sibling_repo = parent_dir.path().join("siblingRepo");
+
+    fs::create_dir_all(repo_a.join("src/com/acme")).expect("repoA src");
+    fs::create_dir_all(repo_a.join("ignored_mod")).expect("ignored_mod");
+    fs::create_dir_all(sibling_repo.join("src")).expect("sibling src");
+
+    fs::write(
+        repo_a.join("src/com/acme/Alpha.java"),
+        "package com.acme;\npublic class Alpha { public void ping() {} }\n",
+    )
+    .expect("write Alpha.java");
+    fs::write(
+        repo_a.join("ignored_mod/Ignored.java"),
+        "package ignored;\npublic class Ignored {}\n",
+    )
+    .expect("write Ignored.java");
+    fs::write(
+        sibling_repo.join("src/Beta.java"),
+        "package sibling;\npublic class Beta {}\n",
+    )
+    .expect("write Beta.java");
+
+    let store_handle = CacheStore::with_base_dir(cache_dir.path());
+    let report = index_repository(
+        &store_handle,
+        &repo_a,
+        &["ignored_mod".to_string()],
+        true,
+    )
+    .expect("index repoA");
+    assert_eq!(report.file_count, 1);
+
+    // 1. Direct query.rs helpers with out-of-root sibling path
+    let search_diag = search_symbols_with_options(
+        &report.repo.root_path,
+        &report.repo.db_path,
+        &report.repo.custom_ignores,
+        "Beta",
+        None,
+        10,
+        Some(&sibling_repo),
+    )
+    .expect("search out of root");
+    assert!(search_diag.hits.is_empty());
+    let note = search_diag.diagnostic.expect("diagnostic expected");
+    assert!(note.contains("is not under the indexed root"));
+    assert!(note.contains("no symbols indexed here"));
+
+    let sym_diag = read_symbol_with_options(
+        &report.repo.root_path,
+        &report.repo.db_path,
+        &report.repo.custom_ignores,
+        "Beta",
+        false,
+        85,
+        Some(&sibling_repo),
+    )
+    .expect("symbol out of root");
+    assert!(sym_diag.slices.is_empty());
+    assert!(sym_diag
+        .diagnostic
+        .as_deref()
+        .unwrap()
+        .contains("is not under the indexed root"));
+
+    let trace_diag = trace_impact_with_options(
+        &report.repo.root_path,
+        &report.repo.db_path,
+        &report.repo.custom_ignores,
+        "Beta",
+        TraceDirection::Both,
+        2,
+        85,
+        Some(&sibling_repo),
+    )
+    .expect("trace out of root");
+    assert!(trace_diag.hops.is_empty());
+    assert!(trace_diag
+        .diagnostic
+        .as_deref()
+        .unwrap()
+        .contains("is not under the indexed root"));
+
+    // 2. Ignored subpath under indexed root matches 0 indexed files -> diagnostic note
+    let ignored_diag = search_symbols_with_options(
+        &report.repo.root_path,
+        &report.repo.db_path,
+        &report.repo.custom_ignores,
+        "Ignored",
+        None,
+        10,
+        Some(Path::new("ignored_mod")),
+    )
+    .expect("search ignored subpath");
+    assert!(ignored_diag.hits.is_empty());
+    assert!(ignored_diag
+        .diagnostic
+        .as_deref()
+        .unwrap()
+        .contains("no symbols indexed here"));
+
+    // 3. Valid indexed subpath under repoA returns matching symbols
+    let valid_sub = search_symbols_with_options(
+        &report.repo.root_path,
+        &report.repo.db_path,
+        &report.repo.custom_ignores,
+        "Alpha",
+        None,
+        10,
+        Some(Path::new("src")),
+    )
+    .expect("search valid subpath");
+    assert!(valid_sub.diagnostic.is_none());
+    assert_eq!(valid_sub.hits.len(), 2);
+
+    // 4. MCP faggio_search/faggio_symbol/faggio_trace with sibling path returns diagnostic hint
+    //    instead of empty list / error / indexing siblingRepo
+    let sibling_str = sibling_repo.to_string_lossy().into_owned();
+    let mcp_reqs = [
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "faggio_search",
+                "arguments": { "query": "Beta", "path": sibling_str }
+            }
+        }),
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "faggio_symbol",
+                "arguments": { "fqn": "Beta", "path": sibling_str }
+            }
+        }),
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "faggio_trace",
+                "arguments": { "fqn": "Beta", "path": sibling_str }
+            }
+        }),
+    ];
+    let mut mcp_in = Vec::new();
+    for r in &mcp_reqs {
+        mcp_in.extend_from_slice(serde_json::to_string(r).unwrap().as_bytes());
+        mcp_in.push(b'\n');
+    }
+    let mut mcp_out = Vec::new();
+    serve_mcp(&store_handle, std::io::Cursor::new(mcp_in), &mut mcp_out).expect("serve_mcp");
+    let resps: Vec<serde_json::Value> = String::from_utf8(mcp_out)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(resps.len(), 3);
+    for resp in &resps {
+        assert_eq!(resp["result"]["isError"], false);
+        let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("Note: path"));
+        assert!(text.contains("is not under the indexed root"));
+        assert!(text.contains("no symbols indexed here"));
+    }
+    // Sibling repo must NOT have been auto-indexed into the registry
+    assert_eq!(store_handle.list_repos().expect("list repos").len(), 1);
+}
+
+#[test]
+fn symbol_body_slicing_preserves_annotations_and_budgets_overloads_and_large_bodies() {
+    let cache_dir = TempDir::new().expect("cache dir");
+    let repo_dir = TempDir::new().expect("repo dir");
+    let root = repo_dir.path();
+    fs::create_dir_all(root.join("src/com/acme/orders")).expect("orders dir");
+
+    // 1. Complete annotation-to-closing-brace slicing + multi-byte UTF-8 + skeleton line ranges
+    let annotated_src = r#"package com.acme.orders;
+
+public class AnnotatedService {
+    private final String label = "héllo 🚀";
+
+    @SuppressWarnings("unchecked")
+    @Deprecated
+    public String renderGreeting(String user) {
+        String note = "café 🚀";
+        return note + ":" + user + ":" + label;
+    }
+}
+"#;
+    fs::write(
+        root.join("src/com/acme/orders/AnnotatedService.java"),
+        annotated_src,
+    )
+    .expect("write AnnotatedService.java");
+
+    // 2. Five overloads of processOrder (~3.6 KB each = ~18 KB total > 12 KB) + giantWorkflow (~16 KB)
+    let mut padding_block = String::new();
+    for line_idx in 0..45 {
+        padding_block.push_str(&format!(
+            "        total += step_{line_idx:02}(qty, \"payload_padding_for_overload_budget\");\n"
+        ));
+    }
+
+    let mut giant_body = String::new();
+    for line_idx in 0..240 {
+        giant_body.push_str(&format!(
+            "        acc += computeSegment_{line_idx:03}(\"café_🚀_{line_idx:03}_segment_payload\");\n"
+        ));
+    }
+
+    let overloads_src = format!(
+        r#"package com.acme.orders;
+
+public class OrderProcessor {{
+    public int processOrder(int qty) {{
+        int total = qty;
+{padding_block}        return total;
+    }}
+
+    public int processOrder(int qty, String currency) {{
+        int total = qty + currency.length();
+{padding_block}        return total;
+    }}
+
+    public int processOrder(int qty, String currency, boolean express) {{
+        int total = qty + (express ? 10 : 0);
+{padding_block}        return total;
+    }}
+
+    public int processOrder(int qty, String currency, boolean express, String promo) {{
+        int total = qty + promo.length();
+{padding_block}        return total;
+    }}
+
+    public int processOrder(int qty, String currency, boolean express, String promo, long ts) {{
+        int total = qty + (int) ts;
+{padding_block}        return total;
+    }}
+
+    public int giantWorkflow(int seed) {{
+        int acc = seed;
+{giant_body}        return acc;
+    }}
+}}
+"#
+    );
+    fs::write(
+        root.join("src/com/acme/orders/OrderProcessor.java"),
+        overloads_src,
+    )
+    .expect("write OrderProcessor.java");
+
+    let store_handle = CacheStore::with_base_dir(cache_dir.path());
+    let report = index_repository(&store_handle, root, &[], true).expect("index orders");
+
+    // Verify full annotation-to-closing-brace slicing + 1-indexed line metadata
+    let ann_slices = read_symbol(
+        &report.repo.root_path,
+        &report.repo.db_path,
+        &[],
+        "com.acme.orders.AnnotatedService.renderGreeting",
+        false,
+    )
+    .expect("read annotated");
+    assert_eq!(ann_slices.len(), 1);
+    let ann = &ann_slices[0];
+    assert!(!ann.truncated);
+    assert!(ann.source_text.starts_with("@SuppressWarnings(\"unchecked\")"));
+    assert!(ann.source_text.ends_with('}'));
+    assert!(ann.source_text.contains("café 🚀"));
+    assert_eq!(ann.start_line, 6);
+    assert_eq!(ann.end_line, 11);
+
+    // Verify skeleton includes 1-indexed start_line..end_line on symbols & skeleton_text
+    let skel = generate_skeletons(
+        &root.join("src/com/acme/orders/AnnotatedService.java"),
+        &LanguageRegistry::default(),
+    )
+    .expect("skeletonize AnnotatedService");
+    assert_eq!(skel.files.len(), 1);
+    let sk = &skel.files[0];
+    assert!(sk.skeleton_text.contains("L6-L11"));
+    assert!(sk.skeleton_text.contains("L3-L12"));
+    assert!(sk.symbols.iter().any(|s| {
+        s.fqn == "com.acme.orders.AnnotatedService.renderGreeting"
+            && s.start_line == 6
+            && s.end_line == 11
+    }));
+
+    // Verify multi-overload 12 KB budget: top matches full, remaining overloads signature-only + truncated=true
+    let overload_res = read_symbol_with_options(
+        &report.repo.root_path,
+        &report.repo.db_path,
+        &[],
+        "processOrder",
+        false,
+        85,
+        None,
+    )
+    .expect("read overloads");
+    assert_eq!(overload_res.slices.len(), 5);
+    assert!(!overload_res.slices[0].truncated);
+    assert!(overload_res.slices[0].source_text.ends_with('}'));
+    assert!(overload_res.slices.iter().any(|s| !s.truncated));
+    assert!(overload_res.slices.iter().any(|s| s.truncated));
+    for s in &overload_res.slices {
+        assert!(s.start_line >= 1 && s.end_line >= s.start_line);
+        if s.truncated {
+            assert!(s.source_text.contains(&s.signature));
+            assert!(s
+                .source_text
+                .contains(&format!("{}:{}-{}", s.rel_path, s.start_line, s.end_line)));
+        } else {
+            assert!(s.source_text.ends_with('}'));
+        }
+    }
+
+    // Verify single >12 KB method keeps ~10 KB up to clean newline boundary + explicit line marker
+    let giant_res = read_symbol_with_options(
+        &report.repo.root_path,
+        &report.repo.db_path,
+        &[],
+        "com.acme.orders.OrderProcessor.giantWorkflow",
+        false,
+        85,
+        None,
+    )
+    .expect("read giantWorkflow");
+    assert_eq!(giant_res.slices.len(), 1);
+    let giant = &giant_res.slices[0];
+    assert!(giant.truncated);
+    assert!(giant.source_text.len() < 12 * 1024);
+    assert!(giant.source_text.contains("// ... [truncated at line "));
+    assert!(giant
+        .source_text
+        .contains(&format!("of {}; read {}:", giant.end_line, giant.rel_path)));
+    assert!(giant.source_text.contains("for remainder]"));
+
+    // Verify MCP faggio_skeleton, faggio_search, and faggio_symbol surface line metadata & clean markers
+    let root_str = root.to_string_lossy().into_owned();
+    let ann_path_str = root
+        .join("src/com/acme/orders/AnnotatedService.java")
+        .to_string_lossy()
+        .into_owned();
+    let mcp_reqs = [
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": "faggio_skeleton", "arguments": { "path": ann_path_str } }
+        }),
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": { "name": "faggio_search", "arguments": { "query": "renderGreeting", "path": root_str } }
+        }),
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": { "name": "faggio_symbol", "arguments": { "fqn": "processOrder", "path": root_str } }
+        }),
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": { "name": "faggio_symbol", "arguments": { "fqn": "com.acme.orders.OrderProcessor.giantWorkflow", "path": root_str } }
+        }),
+    ];
+    let mut mcp_in = Vec::new();
+    for r in &mcp_reqs {
+        mcp_in.extend_from_slice(serde_json::to_string(r).unwrap().as_bytes());
+        mcp_in.push(b'\n');
+    }
+    let mut mcp_out = Vec::new();
+    serve_mcp(&store_handle, std::io::Cursor::new(mcp_in), &mut mcp_out).expect("serve_mcp");
+    let resps: Vec<serde_json::Value> = String::from_utf8(mcp_out)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(resps.len(), 4);
+    assert!(resps[0]["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("L6-L11"));
+    assert!(resps[1]["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("AnnotatedService.java:6-11"));
+    let overload_mcp = resps[2]["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(overload_mcp.contains("[truncated]"));
+    assert!(!overload_mcp.contains("truncated to 16,000 chars"));
+    let giant_mcp = resps[3]["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(giant_mcp.contains("// ... [truncated at line "));
+    assert!(!giant_mcp.contains("truncated to 16,000 chars"));
+}
+
+#[test]
+fn hot_overlay_detects_git_head_drift_after_branch_switch_and_shadows_stale_symbols() {
+    let cache_dir = TempDir::new().expect("cache dir");
+    let repo_dir = TempDir::new().expect("repo dir");
+    let root = repo_dir.path();
+
+    fs::create_dir_all(root.join("src/com/acme")).expect("src dir");
+    fs::write(
+        root.join("src/com/acme/BranchService.java"),
+        r#"package com.acme;
+
+public class BranchService {
+    public String legacyPlan() {
+        return "v1";
+    }
+}
+"#,
+    )
+    .expect("write initial BranchService.java");
+
+    init_git_repo_and_commit(root, "main commit");
+
+    let store_handle = CacheStore::with_base_dir(cache_dir.path());
+    let report = index_repository(&store_handle, root, &[], false).expect("index main");
+
+    // Verify indexed_head_sha is stored in SQLite metadata
+    let conn = store::open_db(&report.repo.db_path).expect("open db");
+    let indexed_sha = store::get_meta(&conn, "indexed_head_sha")
+        .expect("get indexed_head_sha")
+        .expect("indexed_head_sha present");
+    assert_eq!(indexed_sha.len(), 40);
+
+    // Switch to a new branch and commit changes WITHOUT re-indexing SQLite
+    run_git_cmd(root, &["checkout", "-b", "bugfix-branch"]);
+    fs::write(
+        root.join("src/com/acme/BranchService.java"),
+        r#"package com.acme;
+
+public class BranchService {
+    public String patchedPlan(int tier) {
+        return BranchHelper.formatTier(tier);
+    }
+}
+"#,
+    )
+    .expect("update BranchService.java on branch");
+    fs::write(
+        root.join("src/com/acme/BranchHelper.java"),
+        r#"package com.acme;
+
+public class BranchHelper {
+    public static String formatTier(int tier) {
+        return "tier-" + tier;
+    }
+}
+"#,
+    )
+    .expect("write BranchHelper.java on branch");
+    run_git_cmd(root, &["add", "."]);
+    run_git_cmd(root, &["commit", "-m", "bugfix branch commit"]);
+
+    // Verify normalized forward-slash shadowed_paths on HotOverlay directly
+    let overlay = build_hot_overlay_with_head(
+        &report.repo.root_path,
+        &LanguageRegistry::default(),
+        &[],
+        Some(&indexed_sha),
+    )
+    .expect("build_hot_overlay_with_head");
+    assert!(overlay.overlay_warning.is_none());
+    assert!(overlay
+        .shadowed_paths
+        .contains("src/com/acme/BranchService.java"));
+    assert!(overlay
+        .shadowed_paths
+        .contains("src/com/acme/BranchHelper.java"));
+    assert!(overlay
+        .shadowed_paths
+        .iter()
+        .all(|p| !p.contains('\\')));
+
+    // Queries see committed branch symbols and shadow stale main symbols
+    let stale_hits = search_symbols(
+        &report.repo.root_path,
+        &report.repo.db_path,
+        &[],
+        "legacyPlan",
+        None,
+        10,
+    )
+    .expect("search stale legacyPlan");
+    assert!(stale_hits.is_empty());
+
+    let branch_hits = search_symbols(
+        &report.repo.root_path,
+        &report.repo.db_path,
+        &[],
+        "patchedPlan",
+        None,
+        10,
+    )
+    .expect("search patchedPlan");
+    assert_eq!(branch_hits.len(), 1);
+    assert!(branch_hits[0].is_dirty);
+
+    let sym = read_symbol(
+        &report.repo.root_path,
+        &report.repo.db_path,
+        &[],
+        "com.acme.BranchService.patchedPlan",
+        true,
+    )
+    .expect("read patchedPlan");
+    assert_eq!(sym.len(), 1);
+    assert!(sym[0].source_text.contains("BranchHelper.formatTier"));
+
+    let down = trace_impact(
+        &report.repo.root_path,
+        &report.repo.db_path,
+        &[],
+        "com.acme.BranchService.patchedPlan",
+        TraceDirection::Down,
+        2,
+    )
+    .expect("trace branch switch");
+    assert!(down.iter().any(|h| {
+        h.edge_type == "CALLS"
+            && h.target_fqn == "com.acme.BranchHelper.formatTier"
+            && h.is_dirty
+    }));
+}
+
+#[test]
+fn hot_overlay_surfaces_overlay_warning_when_git_fails() {
+    let cache_dir = TempDir::new().expect("cache dir");
+    let repo_dir = TempDir::new().expect("repo dir");
+    let root = repo_dir.path();
+
+    fs::create_dir_all(root.join("src/com/acme")).expect("src dir");
+    fs::write(
+        root.join("src/com/acme/Health.java"),
+        "package com.acme;\npublic class Health { public boolean ok() { return true; } }\n",
+    )
+    .expect("write Health.java");
+    init_git_repo_and_commit(root, "initial");
+
+    let store_handle = CacheStore::with_base_dir(cache_dir.path());
+    let report = index_repository(&store_handle, root, &[], false).expect("index");
+
+    // 1. Corrupt indexed_head_sha so `git diff --name-only <sha> HEAD` returns non-zero
+    {
+        let conn = store::open_db(&report.repo.db_path).expect("open db");
+        conn.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES ('indexed_head_sha', 'deadbeefdeadbeefdeadbeefdeadbeefdeadbeef')",
+            [],
+        )
+        .expect("corrupt indexed_head_sha");
+    }
+
+    let diff_fail_search = search_symbols_with_options(
+        &report.repo.root_path,
+        &report.repo.db_path,
+        &[],
+        "Health",
+        None,
+        10,
+        None,
+    )
+    .expect("search with diff fail");
+    assert!(!diff_fail_search.hits.is_empty());
+    let diff_warn = diff_fail_search
+        .overlay_warning
+        .expect("overlay_warning expected on git diff failure");
+    assert!(diff_warn.contains("git diff"));
+
+    // 2. Corrupt .git/HEAD so `git status` / `git rev-parse HEAD` fails; verify MCP surfaces overlay_warning
+    fs::write(root.join(".git/HEAD"), "corrupted-git-head-pointer\n").expect("corrupt .git/HEAD");
+
+    let overlay_err = build_hot_overlay_with_head(
+        &report.repo.root_path,
+        &LanguageRegistry::default(),
+        &[],
+        Some("deadbeef"),
+    )
+    .expect("build_hot_overlay_with_head degrades with warning");
+    assert!(overlay_err.overlay_warning.is_some());
+
+    let root_str = root.to_string_lossy().into_owned();
+    let mcp_reqs = [
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": "faggio_search", "arguments": { "query": "Health", "path": root_str } }
+        }),
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": { "name": "faggio_symbol", "arguments": { "fqn": "com.acme.Health.ok", "path": root_str } }
+        }),
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": { "name": "faggio_trace", "arguments": { "fqn": "com.acme.Health", "path": root_str } }
+        }),
+    ];
+    let mut mcp_in = Vec::new();
+    for r in &mcp_reqs {
+        mcp_in.extend_from_slice(serde_json::to_string(r).unwrap().as_bytes());
+        mcp_in.push(b'\n');
+    }
+    let mut mcp_out = Vec::new();
+    serve_mcp(&store_handle, std::io::Cursor::new(mcp_in), &mut mcp_out).expect("serve_mcp");
+    let resps: Vec<serde_json::Value> = String::from_utf8(mcp_out)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(resps.len(), 3);
+    for resp in &resps {
+        let txt = resp["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(
+            txt.contains("overlay_warning:"),
+            "expected overlay_warning in MCP output, got: {txt}"
+        );
+    }
+}
+
+#[test]
+fn skeleton_preserves_type_header_groups_members_and_summarizes_large_classes_under_8kb() {
+    let dir = TempDir::new().expect("create skeleton v11c temp dir");
+    let cache_dir = TempDir::new().expect("create cache temp dir");
+    let root = dir.path();
+
+    let mut imports = String::new();
+    for i in 1..=20 {
+        imports.push_str(&format!("import com.acme.external.Dep{i:02};\n"));
+    }
+
+    let mut private_helpers = String::new();
+    for i in 1..=180 {
+        private_helpers.push_str(&format!(
+            r#"
+    private String buildHelperSegment{i:03}(String input, int attempt) {{
+        StringBuilder sb = new StringBuilder();
+        sb.append(input).append(":").append(attempt).append(":").append({i});
+        if (attempt > 3) {{
+            sb.append(":retry");
+        }}
+        return sb.toString();
+    }}
+"#
+        ));
+    }
+
+    let long_template = "segment_".repeat(25);
+    let large_class = format!(
+        r#"package com.acme.einv;
+
+{imports}
+public class ZFEInvoiceConnectorImpl
+        extends AbstractInvoiceConnector
+        implements ZFEInvoiceConnector, RetryableConnector, java.io.Serializable {{
+    public static final String API_VERSION = "2026.1";
+    public static final String LONG_TEMPLATE = "{long_template}";
+    private final String endpointUrl;
+
+    public ZFEInvoiceConnectorImpl(String endpointUrl) {{
+        this.endpointUrl = endpointUrl;
+    }}
+
+    @Override
+    public String submitInvoice(String payload, boolean dryRun) {{
+        String segment = buildHelperSegment001(payload, 1);
+        return this.endpointUrl + "/" + segment + "?dryRun=" + dryRun;
+    }}
+
+    @Override
+    public String fetchStatus(String invoiceId) {{
+        return this.endpointUrl + "/status/" + invoiceId;
+    }}
+
+    @Override
+    public int maxAttempts() {{
+        return 3;
+    }}
+
+    protected String signPayload(String raw) {{
+        return "sig:" + raw;
+    }}
+{private_helpers}}}
+"#
+    );
+
+    let iface_src = r#"package com.acme.einv;
+
+public interface ExtendedConnector extends BaseConnector, AuditAware {
+    String DEFAULT_MODE = "LIVE";
+    boolean ping(String target);
+    private String normalizeTarget(String target) {
+        return target.trim();
+    }
+}
+"#;
+
+    let impl_rel = "src/com/acme/einv/ZFEInvoiceConnectorImpl.java";
+    let iface_rel = "src/com/acme/einv/ExtendedConnector.java";
+    fs::create_dir_all(root.join("src/com/acme/einv")).expect("mkdirs");
+    fs::write(root.join(impl_rel), &large_class).expect("write large class");
+    fs::write(root.join(iface_rel), iface_src).expect("write interface");
+
+    let java = JavaSupport;
+    let res = java
+        .skeletonize(impl_rel, large_class.as_bytes())
+        .expect("skeletonize large class");
+    let sk = &res.skeleton_text;
+
+    assert!(
+        res.skeleton_bytes <= 8 * 1024,
+        "expected skeleton <= 8192 bytes, got {}",
+        res.skeleton_bytes
+    );
+    assert!(
+        res.reduction_pct > 80.0,
+        "expected >80% reduction on large class, got {:.2}%",
+        res.reduction_pct
+    );
+
+    // Header (package, extends, implements) guaranteed at very top before fields/methods
+    let pkg_pos = sk.find("package com.acme.einv;").expect("package at top");
+    let cls_pos = sk
+        .find("public class ZFEInvoiceConnectorImpl extends AbstractInvoiceConnector implements ZFEInvoiceConnector, RetryableConnector, java.io.Serializable {")
+        .expect("full extends/implements header");
+    let fields_pos = sk.find("// Fields / Constants").expect("fields group");
+    let ctors_pos = sk.find("// Constructors").expect("constructors group");
+    let pub_pos = sk.find("// Public Methods").expect("public methods group");
+    let priv_group_pos = sk
+        .find("// Package/Protected/Private Methods")
+        .expect("non-public methods group");
+
+    assert!(pkg_pos < cls_pos);
+    assert!(cls_pos < fields_pos);
+    assert!(fields_pos < ctors_pos);
+    assert!(ctors_pos < pub_pos);
+    assert!(pub_pos < priv_group_pos);
+
+    // Full constants and public methods preserved, protected method preserved, private tail cleanly summarized
+    assert!(sk.contains("public static final String API_VERSION = \"2026.1\";"));
+    assert!(sk.contains("LONG_TEMPLATE = \"segment_"));
+    assert!(sk.contains("public ZFEInvoiceConnectorImpl(String endpointUrl) { ... }"));
+    assert!(sk.contains("public String submitInvoice(String payload, boolean dryRun) { ... }"));
+    assert!(sk.contains("public String fetchStatus(String invoiceId) { ... }"));
+    assert!(sk.contains("public int maxAttempts() { ... }"));
+    assert!(sk.contains("protected String signPayload(String raw) { ... }"));
+    assert!(sk.contains("private methods omitted (L"));
+    assert!(sk.contains("// ... ") && sk.contains("private methods omitted (L"));
+    assert!(sk.trim_end().ends_with('}'));
+
+    // Verify interface extends header & implicit-public vs private grouping
+    let iface_res = java
+        .skeletonize(iface_rel, iface_src.as_bytes())
+        .expect("skeletonize interface");
+    let isk = &iface_res.skeleton_text;
+    assert!(isk.contains("public interface ExtendedConnector extends BaseConnector, AuditAware {"));
+    let ipub = isk.find("// Public Methods").expect("iface public methods");
+    let ipriv = isk
+        .find("// Package/Protected/Private Methods")
+        .expect("iface private methods");
+    let ping_pos = isk.find("boolean ping(String target);").expect("ping method");
+    let norm_pos = isk
+        .find("private String normalizeTarget(String target)")
+        .expect("normalizeTarget");
+    assert!(ipub < ping_pos && ping_pos < ipriv && ipriv < norm_pos);
+
+    // Verify via MCP faggio_skeleton
+    let store_handle = CacheStore::with_base_dir(cache_dir.path());
+    let _report = index_repository(&store_handle, root, &[], true).expect("index repo");
+    let impl_abs = root.join(impl_rel).to_string_lossy().into_owned();
+    let req = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": { "name": "faggio_skeleton", "arguments": { "path": impl_abs } }
+    });
+    let mut mcp_in = serde_json::to_vec(&req).unwrap();
+    mcp_in.push(b'\n');
+    let mut mcp_out = Vec::new();
+    serve_mcp(&store_handle, std::io::Cursor::new(mcp_in), &mut mcp_out).expect("serve_mcp");
+    let resp: serde_json::Value = serde_json::from_slice(&mcp_out).expect("mcp resp");
+    assert_eq!(resp["result"]["isError"], false);
+    let txt = resp["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(txt.contains("implements ZFEInvoiceConnector, RetryableConnector, java.io.Serializable"));
+    assert!(txt.contains("private methods omitted (L"));
+    assert!(!txt.contains("truncated to 16,000 chars"));
+}
+
+#[test]
+fn search_ranks_exact_matches_first_caps_limit_reports_total_and_shows_field_constants() {
+    let dir = TempDir::new().expect("create search ranking temp dir");
+    let cache_dir = TempDir::new().expect("create cache temp dir");
+    let root = dir.path();
+    fs::create_dir_all(root.join("src/com/acme/dates")).expect("mkdirs");
+
+    let long_val = "v1_".repeat(60); // 180 chars (> 120 char cap)
+    let core_src = format!(
+        r#"package com.acme.dates;
+
+public class DateConstants {{
+    public static final String START_DATE = "2026-01-01";
+    public static final String HUGE_CONFIG = "{long_val}";
+    public static final String START_DATE_FORMAT = "yyyy-MM-dd";
+    public static final String START_DATE_UTC = "UTC";
+    public static final String start_date = "legacy-lower";
+    public static final String start_date_legacy = "old";
+
+    public String getStartDate() {{
+        return START_DATE;
+    }}
+
+    public String computeStartDate() {{
+        return START_DATE_UTC;
+    }}
+}}
+"#
+    );
+    fs::write(root.join("src/com/acme/dates/DateConstants.java"), core_src)
+        .expect("write DateConstants.java");
+
+    for i in 1..=30 {
+        let job_src = format!(
+            r#"package com.acme.dates;
+
+public class BatchJob{i:02} {{
+    public static final String LEGACY_START_DATE = "1970-01-{i:02}";
+    public String fetchStartDateReport{i:02}() {{
+        return LEGACY_START_DATE;
+    }}
+}}
+"#
+        );
+        fs::write(
+            root.join(format!("src/com/acme/dates/BatchJob{i:02}.java")),
+            job_src,
+        )
+        .expect("write BatchJob");
+    }
+
+    let store_handle = CacheStore::with_base_dir(cache_dir.path());
+    let report = index_repository(&store_handle, root, &[], true).expect("index repo");
+
+    // 1. Search "START_DATE" with default limit 20:
+    // Exact case-sensitive -> exact case-insensitive -> prefix (cs -> ci) -> substring
+    let res = search_symbols_with_options(
+        &report.repo.root_path,
+        &report.repo.db_path,
+        &[],
+        "START_DATE",
+        None,
+        20,
+        None,
+    )
+    .expect("search START_DATE");
+
+    assert_eq!(res.hits.len(), 20);
+    assert_eq!(
+        res.total_matches, 35,
+        "expected exactly 35 total matches (5 in DateConstants + 30 LEGACY_START_DATE)"
+    );
+    assert_eq!(res.hits[0].short_name, "START_DATE");
+    assert_eq!(res.hits[0].kind, "field");
+    assert!(
+        res.hits[0].signature.contains("= \"2026-01-01\""),
+        "expected inline constant value in signature: {}",
+        res.hits[0].signature
+    );
+
+    let names: Vec<&str> = res.hits.iter().map(|h| h.short_name.as_str()).collect();
+    let idx_exact_cs = names.iter().position(|&n| n == "START_DATE").unwrap();
+    let idx_exact_ci = names.iter().position(|&n| n == "start_date").unwrap();
+    let idx_prefix_cs = names.iter().position(|&n| n == "START_DATE_FORMAT").unwrap();
+    let idx_prefix_ci = names.iter().position(|&n| n == "start_date_legacy").unwrap();
+    let idx_sub = names.iter().position(|&n| n == "LEGACY_START_DATE").unwrap();
+    assert!(idx_exact_cs < idx_exact_ci);
+    assert!(idx_exact_ci < idx_prefix_cs);
+    assert!(idx_prefix_cs < idx_prefix_ci);
+    assert!(idx_prefix_ci < idx_sub);
+
+    // 2. Field with huge constant value truncates initializer cleanly to <= 120 chars
+    let huge_res = search_symbols_with_options(
+        &report.repo.root_path,
+        &report.repo.db_path,
+        &[],
+        "HUGE_CONFIG",
+        Some("field"),
+        10,
+        None,
+    )
+    .expect("search HUGE_CONFIG");
+    assert_eq!(huge_res.hits.len(), 1);
+    let huge_sig = &huge_res.hits[0].signature;
+    let val_part = huge_sig
+        .split_once("= ")
+        .map(|(_, v)| v)
+        .expect("inline = value");
+    assert!(
+        val_part.chars().count() <= 120 && val_part.ends_with("..."),
+        "expected compacted constant <= 120 chars ending in '...', got {} chars: {val_part}",
+        val_part.chars().count()
+    );
+
+    // 3. CamelCase substring query ("StartDate") still finds getStartDate / computeStartDate cleanly ranked by closeness
+    let camel_res = search_symbols_with_options(
+        &report.repo.root_path,
+        &report.repo.db_path,
+        &[],
+        "StartDate",
+        Some("method"),
+        20,
+        None,
+    )
+    .expect("search StartDate");
+    assert_eq!(camel_res.total_matches, 32);
+    assert!(camel_res.hits.iter().any(|h| h.short_name == "getStartDate"));
+    assert!(camel_res
+        .hits
+        .iter()
+        .any(|h| h.short_name == "computeStartDate"));
+
+    // 4. Verify MCP faggio_search schema (default=20, max=100), default capping footer, and limit=100 behavior
+    let root_str = root.to_string_lossy().into_owned();
+    let mcp_reqs = [
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/list"
+        }),
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": { "name": "faggio_search", "arguments": { "query": "START_DATE", "path": root_str } }
+        }),
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": { "name": "faggio_search", "arguments": { "query": "START_DATE", "limit": 5, "path": root_str } }
+        }),
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": { "name": "faggio_search", "arguments": { "query": "START_DATE", "limit": 100, "path": root_str } }
+        }),
+    ];
+    let mut mcp_in = Vec::new();
+    for r in &mcp_reqs {
+        mcp_in.extend_from_slice(serde_json::to_string(r).unwrap().as_bytes());
+        mcp_in.push(b'\n');
+    }
+    let mut mcp_out = Vec::new();
+    serve_mcp(&store_handle, std::io::Cursor::new(mcp_in), &mut mcp_out).expect("serve_mcp");
+    let resps: Vec<serde_json::Value> = String::from_utf8(mcp_out)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(resps.len(), 4);
+
+    let search_tool = resps[0]["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "faggio_search")
+        .expect("faggio_search tool def");
+    assert_eq!(search_tool["inputSchema"]["properties"]["limit"]["default"], 20);
+    assert_eq!(search_tool["inputSchema"]["properties"]["limit"]["maximum"], 100);
+    assert_eq!(search_tool["inputSchema"]["properties"]["limit"]["minimum"], 1);
+
+    let default_txt = resps[1]["result"]["content"][0]["text"].as_str().unwrap();
+    let expected_footer_20 = format!(
+        "... [showing 20 of {} matches; refine with kind, path, or higher limit]",
+        res.total_matches
+    );
+    assert!(
+        default_txt.contains(&expected_footer_20),
+        "expected default showing 20 footer in:\n{default_txt}"
+    );
+    assert!(default_txt.lines().next().unwrap().contains("START_DATE"));
+
+    let limit5_txt = resps[2]["result"]["content"][0]["text"].as_str().unwrap();
+    let expected_footer_5 = format!(
+        "... [showing 5 of {} matches; refine with kind, path, or higher limit]",
+        res.total_matches
+    );
+    assert!(limit5_txt.contains(&expected_footer_5));
+
+    let full_txt = resps[3]["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(!full_txt.contains("... [showing "));
 }

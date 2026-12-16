@@ -20,13 +20,19 @@ pub use error::FaggioError;
 pub use index_engine::{index_repository, index_repository_with_registry, IndexReport};
 pub use lang::{
     ExtractedGraph, LanguageRegistry, LanguageSupport, RawEdge, RawSymbol, SkeletonResult,
+    SkeletonSymbolSpan,
 };
 pub use mcp::serve_mcp;
-pub use overlay::{build_hot_overlay, HotOverlay, OverlayEdge, OverlaySymbol};
+pub use overlay::{
+    build_hot_overlay, build_hot_overlay_with_head, HotOverlay, OverlayEdge, OverlaySymbol,
+};
 pub use path_norm::{canonical_root, repo_hash, to_rel_unix};
 pub use query::{
-    read_symbol, search_symbols, trace_impact, CalleeSignature, SymbolHit, SymbolSlice,
-    TraceDirection, TraceHop,
+    format_callee_line, format_trace_hop_line, read_symbol, read_symbol_with_options,
+    search_symbols, search_symbols_with_options, trace_impact, trace_impact_with_options,
+    CalleeSignature, SearchResult, SymbolHit, SymbolReadResult, SymbolSlice, TraceDirection,
+    TraceHop, TraceResult, DEFAULT_MIN_CONFIDENCE, DEFAULT_SEARCH_LIMIT, MAX_SEARCH_LIMIT,
+    SOFT_OUTPUT_BUDGET_BYTES,
 };
 pub use registry::{CacheStore, RegisteredRepo, RepoEntry};
 pub use ui_server::{

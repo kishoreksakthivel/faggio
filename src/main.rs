@@ -4,9 +4,11 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 
 use faggio::{
-    generate_skeletons, generate_skeletons_with_telemetry, index_repository, lookup_repo,
-    query_events, read_symbol, search_symbols, serve_mcp, serve_ui, trace_impact, CacheStore,
-    LanguageRegistry, TraceDirection,
+    format_callee_line, format_trace_hop_line, generate_skeletons,
+    generate_skeletons_with_telemetry, index_repository, lookup_repo, query_events,
+    read_symbol_with_options, search_symbols_with_options, serve_mcp, serve_ui,
+    trace_impact_with_options, CacheStore, LanguageRegistry, TraceDirection, DEFAULT_MIN_CONFIDENCE,
+    DEFAULT_SEARCH_LIMIT,
 };
 
 #[derive(Debug, Parser)]
@@ -59,13 +61,21 @@ enum Commands {
         #[arg(long)]
         kind: Option<String>,
 
-        /// Maximum number of results to return.
-        #[arg(long, default_value_t = 20)]
-        limit: usize,
+        /// Maximum number of results to return (1..=100).
+        #[arg(
+            long,
+            default_value_t = DEFAULT_SEARCH_LIMIT as u64,
+            value_parser = clap::value_parser!(u64).range(1..=100)
+        )]
+        limit: u64,
 
         /// Path inside the target repository (defaults to current directory).
         #[arg(long, default_value = ".")]
         repo: PathBuf,
+
+        /// Optional subpath or file filter inside the repository.
+        #[arg(long)]
+        path: Option<PathBuf>,
     },
 
     /// Read exact source slice from disk for a symbol by FQN or short name.
@@ -77,9 +87,21 @@ enum Commands {
         #[arg(long)]
         callees: bool,
 
+        /// Minimum edge confidence (0..=100) when expanding outgoing callees.
+        #[arg(
+            long = "min-confidence",
+            default_value_t = DEFAULT_MIN_CONFIDENCE,
+            value_parser = clap::value_parser!(i32).range(0..=100)
+        )]
+        min_confidence: i32,
+
         /// Path inside the target repository (defaults to current directory).
         #[arg(long, default_value = ".")]
         repo: PathBuf,
+
+        /// Optional subpath or file filter inside the repository.
+        #[arg(long)]
+        path: Option<PathBuf>,
     },
 
     /// Trace upstream callers/routes or downstream callees/implementations across the graph.
@@ -95,9 +117,21 @@ enum Commands {
         #[arg(long, default_value_t = 2)]
         hops: usize,
 
+        /// Minimum edge confidence (0..=100; default 85 skips low-confidence name-only CALLS).
+        #[arg(
+            long = "min-confidence",
+            default_value_t = DEFAULT_MIN_CONFIDENCE,
+            value_parser = clap::value_parser!(i32).range(0..=100)
+        )]
+        min_confidence: i32,
+
         /// Path inside the target repository (defaults to current directory).
         #[arg(long, default_value = ".")]
         repo: PathBuf,
+
+        /// Optional subpath or file filter inside the repository.
+        #[arg(long)]
+        path: Option<PathBuf>,
     },
 
     /// Start the stdio MCP JSON-RPC 2.0 server for coding agents.
@@ -251,21 +285,29 @@ fn main() -> Result<()> {
             kind,
             limit,
             repo,
+            path,
         } => {
             let store = CacheStore::default_system()?;
             let reg = lookup_repo(&store, &repo)?;
-            let hits = search_symbols(
+            let result = search_symbols_with_options(
                 &reg.root_path,
                 &reg.db_path,
                 &reg.custom_ignores,
                 &query,
                 kind.as_deref(),
-                limit,
+                limit as usize,
+                path.as_deref(),
             )?;
-            if hits.is_empty() {
+            if let Some(ref warn) = result.overlay_warning {
+                println!("overlay_warning: {warn}");
+            }
+            if let Some(note) = result.diagnostic {
+                println!("{note}");
+            } else if result.hits.is_empty() {
                 println!("No symbols matched '{query}'.");
             } else {
-                for hit in hits {
+                let shown = result.hits.len();
+                for hit in result.hits {
                     let dirty = if hit.is_dirty { " [dirty]" } else { "" };
                     println!(
                         "[{}]{} {} ({}:{}-{}) — {}",
@@ -278,32 +320,47 @@ fn main() -> Result<()> {
                         hit.signature
                     );
                 }
+                if result.total_matches > shown {
+                    println!(
+                        "... [showing {shown} of {} matches; refine with kind, path, or higher limit]",
+                        result.total_matches
+                    );
+                }
             }
         }
         Commands::Symbol {
             fqn_or_name,
             callees,
+            min_confidence,
             repo,
+            path,
         } => {
             let store = CacheStore::default_system()?;
             let reg = lookup_repo(&store, &repo)?;
-            let slices = read_symbol(
+            let result = read_symbol_with_options(
                 &reg.root_path,
                 &reg.db_path,
                 &reg.custom_ignores,
                 &fqn_or_name,
                 callees,
+                min_confidence,
+                path.as_deref(),
             )?;
-            if slices.is_empty() {
+            if let Some(ref warn) = result.overlay_warning {
+                println!("overlay_warning: {warn}");
+            }
+            if let Some(note) = result.diagnostic {
+                println!("{note}");
+            } else if result.slices.is_empty() {
                 println!("Symbol '{fqn_or_name}' not found.");
             } else {
-                for slice in slices {
+                for slice in result.slices {
                     let dirty = if slice.is_dirty { " [dirty]" } else { "" };
+                    let trunc = if slice.truncated { " [truncated]" } else { "" };
                     println!(
-                        "=== {} [{}]{} ({}:{}-{}, bytes {}..{}) ===",
+                        "=== {} [{}]{dirty}{trunc} ({}:{}-{}, bytes {}..{}) ===",
                         slice.fqn,
                         slice.kind,
-                        dirty,
                         slice.rel_path,
                         slice.start_line,
                         slice.end_line,
@@ -311,23 +368,15 @@ fn main() -> Result<()> {
                         slice.end_byte
                     );
                     println!("{}", slice.source_text);
-                    if callees && !slice.callees.is_empty() {
+                    if callees
+                        && (!slice.callees.is_empty() || slice.callees_truncation_note.is_some())
+                    {
                         println!("--- Outgoing targets ---");
                         for c in &slice.callees {
-                            match (&c.resolved_fqn, &c.signature, &c.rel_path, c.start_line) {
-                                (Some(fqn), Some(sig), Some(path), Some(line)) => {
-                                    println!(
-                                        "  [{} conf={}] {} ({}:{}) :: {}",
-                                        c.edge_type, c.confidence, fqn, path, line, sig
-                                    );
-                                }
-                                _ => {
-                                    println!(
-                                        "  [{} conf={}] {}",
-                                        c.edge_type, c.confidence, c.target_ref
-                                    );
-                                }
-                            }
+                            println!("{}", format_callee_line(c));
+                        }
+                        if let Some(ref note) = slice.callees_truncation_note {
+                            println!("{note}");
                         }
                     }
                     println!();
@@ -338,36 +387,35 @@ fn main() -> Result<()> {
             fqn_or_name,
             direction,
             hops,
+            min_confidence,
             repo,
+            path,
         } => {
             let store = CacheStore::default_system()?;
             let reg = lookup_repo(&store, &repo)?;
-            let trace = trace_impact(
+            let result = trace_impact_with_options(
                 &reg.root_path,
                 &reg.db_path,
                 &reg.custom_ignores,
                 &fqn_or_name,
                 direction,
                 hops,
+                min_confidence,
+                path.as_deref(),
             )?;
-            if trace.is_empty() {
+            if let Some(ref warn) = result.overlay_warning {
+                println!("overlay_warning: {warn}");
+            }
+            if let Some(note) = result.diagnostic {
+                println!("{note}");
+            } else if result.hops.is_empty() {
                 println!("No trace edges found for '{fqn_or_name}'.");
             } else {
-                for hop in trace {
-                    let dirty = if hop.is_dirty { " [dirty]" } else { "" };
-                    println!(
-                        "[hop {} {} | {} conf={}]{} {} -> {} [{}] ({}:{})",
-                        hop.hop,
-                        hop.direction,
-                        hop.edge_type,
-                        hop.confidence,
-                        dirty,
-                        hop.source_fqn,
-                        hop.target_fqn,
-                        hop.target_kind,
-                        hop.rel_path,
-                        hop.start_line
-                    );
+                for hop in &result.hops {
+                    println!("{}", format_trace_hop_line(hop));
+                }
+                if let Some(ref note) = result.truncation_note {
+                    println!("{note}");
                 }
             }
         }
@@ -437,4 +485,74 @@ fn main() -> Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_trace_and_symbol_parse_min_confidence_and_path_filter() {
+        let trace_default = Cli::try_parse_from(["faggio", "trace", "Foo"]).expect("trace default");
+        match trace_default.command {
+            Commands::Trace {
+                min_confidence,
+                path,
+                ..
+            } => {
+                assert_eq!(min_confidence, DEFAULT_MIN_CONFIDENCE);
+                assert!(path.is_none());
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let trace_custom = Cli::try_parse_from([
+            "faggio",
+            "trace",
+            "Foo",
+            "--min-confidence",
+            "70",
+            "--path",
+            "../sibling",
+        ])
+        .expect("trace custom");
+        match trace_custom.command {
+            Commands::Trace {
+                min_confidence,
+                path,
+                ..
+            } => {
+                assert_eq!(min_confidence, 70);
+                assert_eq!(path.as_deref(), Some(std::path::Path::new("../sibling")));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        assert!(Cli::try_parse_from(["faggio", "trace", "Foo", "--min-confidence", "101"]).is_err());
+
+        let sym_default = Cli::try_parse_from(["faggio", "symbol", "Foo", "--callees"])
+            .expect("symbol default");
+        match sym_default.command {
+            Commands::Symbol {
+                callees,
+                min_confidence,
+                ..
+            } => {
+                assert!(callees);
+                assert_eq!(min_confidence, DEFAULT_MIN_CONFIDENCE);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let search_default = Cli::try_parse_from(["faggio", "search", "START_DATE"])
+            .expect("search default");
+        match search_default.command {
+            Commands::Search { limit, .. } => {
+                assert_eq!(limit, DEFAULT_SEARCH_LIMIT as u64);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+        assert!(Cli::try_parse_from(["faggio", "search", "Foo", "--limit", "101"]).is_err());
+        assert!(Cli::try_parse_from(["faggio", "search", "Foo", "--limit", "0"]).is_err());
+    }
 }

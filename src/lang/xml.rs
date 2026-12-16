@@ -6,7 +6,9 @@ use quick_xml::reader::Reader;
 use quick_xml::XmlVersion;
 
 use crate::error::FaggioError;
-use crate::lang::{ExtractedGraph, LanguageSupport, RawEdge, RawSymbol, SkeletonResult};
+use crate::lang::{
+    ExtractedGraph, LanguageSupport, RawEdge, RawSymbol, SkeletonResult, SkeletonSymbolSpan,
+};
 
 const KEY_ATTRIBUTES: &[&str] = &[
     "id",
@@ -169,7 +171,20 @@ impl LanguageSupport for XmlSupport {
             has_parse_errors = true;
         }
 
-        let skeleton_text = out.trim_end_matches('\n').to_string();
+        let graph = self.extract_graph(rel_path, src)?;
+        let symbol_spans: Vec<SkeletonSymbolSpan> = graph
+            .symbols
+            .into_iter()
+            .map(|s| SkeletonSymbolSpan {
+                fqn: s.fqn,
+                short_name: s.short_name,
+                kind: s.kind,
+                start_line: s.start_line,
+                end_line: s.end_line,
+            })
+            .collect();
+
+        let skeleton_text = annotate_xml_skeleton_lines(out.trim_end_matches('\n'), &symbol_spans);
 
         Ok(SkeletonResult::new(
             rel_path,
@@ -177,7 +192,8 @@ impl LanguageSupport for XmlSupport {
             skeleton_text,
             src.len(),
             has_parse_errors,
-        ))
+        )
+        .with_symbols(symbol_spans))
     }
 
     fn extract_graph(&self, rel_path: &str, src: &[u8]) -> Result<ExtractedGraph, FaggioError> {
@@ -188,9 +204,72 @@ impl LanguageSupport for XmlSupport {
         let bom_len = raw_str.len() - xml_str.len();
 
         let (servlets, filters) = pass1_collect_components(xml_str);
-        let graph = pass2_extract_mappings(xml_str, src, bom_len, &servlets, &filters);
+        let graph = pass2_extract_mappings(rel_path, xml_str, src, bom_len, &servlets, &filters);
         Ok(graph)
     }
+}
+
+/// Normalizes a repository-relative XML path to forward slashes for deterministic FQN namespacing.
+pub fn normalize_xml_rel_path(rel_path: &str) -> String {
+    let replaced = rel_path.replace('\\', "/");
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in replaced.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+    if parts.is_empty() {
+        "web.xml".to_string()
+    } else {
+        parts.join("/")
+    }
+}
+
+/// Builds a collision-free FQN for a `web.xml` servlet or filter URL mapping.
+pub fn xml_endpoint_fqn(rel_path: &str, component_name: &str, pattern: &str) -> String {
+    let norm_path = normalize_xml_rel_path(rel_path);
+    format!("{norm_path}:{component_name}:{pattern}")
+}
+
+/// Builds a collision-free FQN for a `web.xml` `<listener>` entry.
+pub fn xml_listener_fqn(rel_path: &str, listener_class: &str) -> String {
+    let norm_path = normalize_xml_rel_path(rel_path);
+    format!("{norm_path}:listener:{listener_class}")
+}
+
+fn annotate_xml_skeleton_lines(skeleton: &str, symbols: &[SkeletonSymbolSpan]) -> String {
+    if symbols.is_empty() {
+        return skeleton.to_string();
+    }
+    let mut unique_ranges: Vec<(usize, usize)> = Vec::new();
+    for sym in symbols {
+        let range = (sym.start_line, sym.end_line);
+        if !unique_ranges.contains(&range) {
+            unique_ranges.push(range);
+        }
+    }
+    let mut range_iter = unique_ranges.into_iter();
+    let mut annotated = String::with_capacity(skeleton.len() + symbols.len() * 16);
+    for (idx, line) in skeleton.split('\n').enumerate() {
+        if idx > 0 {
+            annotated.push('\n');
+        }
+        annotated.push_str(line);
+        let trimmed = line.trim();
+        if trimmed.starts_with("</servlet-mapping>")
+            || trimmed.starts_with("</filter-mapping>")
+            || trimmed.starts_with("</listener>")
+        {
+            if let Some((start_line, end_line)) = range_iter.next() {
+                let _ = write!(annotated, " <!-- L{start_line}-{end_line} -->");
+            }
+        }
+    }
+    annotated
 }
 
 fn pass1_collect_components(xml_str: &str) -> (HashMap<String, String>, HashMap<String, String>) {
@@ -267,6 +346,7 @@ fn pass1_collect_components(xml_str: &str) -> (HashMap<String, String>, HashMap<
 }
 
 fn pass2_extract_mappings(
+    rel_path: &str,
     xml_str: &str,
     src: &[u8],
     bom_len: usize,
@@ -353,6 +433,7 @@ fn pass2_extract_mappings(
                         if !name.is_empty() && !cur_patterns.is_empty() {
                             let resolved = servlets.get(&name);
                             emit_mapping_symbols(
+                                rel_path,
                                 "servlet-mapping",
                                 &name,
                                 resolved.map(String::as_str),
@@ -373,6 +454,7 @@ fn pass2_extract_mappings(
                         if !name.is_empty() && !cur_patterns.is_empty() {
                             let resolved = filters.get(&name);
                             emit_mapping_symbols(
+                                rel_path,
                                 "filter-mapping",
                                 &name,
                                 resolved.map(String::as_str),
@@ -391,7 +473,7 @@ fn pass2_extract_mappings(
                         let end_byte = ((reader.buffer_position() as usize) + bom_len).min(src.len());
                         let listener_class = cur_listener_class.trim().to_string();
                         if !listener_class.is_empty() {
-                            let fqn = format!("web.xml:listener:{listener_class}");
+                            let fqn = xml_listener_fqn(rel_path, &listener_class);
                             let start_line = line_at_byte(src, block_start);
                             let end_line = line_at_byte(src, end_byte.saturating_sub(1));
                             symbols.push(RawSymbol {
@@ -426,6 +508,7 @@ fn pass2_extract_mappings(
 
 #[allow(clippy::too_many_arguments)]
 fn emit_mapping_symbols(
+    rel_path: &str,
     tag_label: &str,
     component_name: &str,
     resolved_class: Option<&str>,
@@ -439,7 +522,7 @@ fn emit_mapping_symbols(
     let start_line = line_at_byte(src, start_byte);
     let end_line = line_at_byte(src, end_byte.saturating_sub(1));
     for pattern in patterns {
-        let fqn = format!("web.xml:{component_name}:{pattern}");
+        let fqn = xml_endpoint_fqn(rel_path, component_name, pattern);
         let signature = match resolved_class {
             Some(cls) => format!("<{tag_label}> {pattern} -> {cls}"),
             None => format!("<{tag_label}> {pattern} -> {component_name}"),
@@ -556,5 +639,34 @@ fn write_escaped_attr(out: &mut String, val: &str) {
             '>' => out.push_str("&gt;"),
             _ => out.push(ch),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn xml_fqn_helpers_normalize_multi_webapp_paths() {
+        assert_eq!(
+            xml_endpoint_fqn(
+                "accountant\\WEB-INF\\web.xml",
+                "AuthorizationFilter",
+                "/*"
+            ),
+            "accountant/WEB-INF/web.xml:AuthorizationFilter:/*"
+        );
+        assert_eq!(
+            xml_endpoint_fqn("./zbooks/WEB-INF/web.xml", "AuthorizationFilter", "/*"),
+            "zbooks/WEB-INF/web.xml:AuthorizationFilter:/*"
+        );
+        assert_eq!(
+            xml_endpoint_fqn("web.xml", "ChargeServlet", "/charge"),
+            "web.xml:ChargeServlet:/charge"
+        );
+        assert_eq!(
+            xml_listener_fqn("appA/WEB-INF/web.xml", "com.acme.StartupListener"),
+            "appA/WEB-INF/web.xml:listener:com.acme.StartupListener"
+        );
     }
 }

@@ -14,7 +14,7 @@ use crate::ensure_indexed;
 use crate::error::FaggioError;
 use crate::index_engine::{index_repository, rel_to_abs, IndexReport};
 use crate::lang::{LanguageRegistry, SkeletonResult};
-use crate::overlay::{build_hot_overlay, HotOverlay};
+use crate::overlay::{build_hot_overlay_with_head, HotOverlay};
 use crate::path_norm::canonical_root;
 use crate::query::{
     read_symbol, search_symbols, trace_impact, SymbolHit, SymbolSlice, TraceDirection, TraceHop,
@@ -395,7 +395,9 @@ fn handle_stats(store: &CacheStore, req: &HttpRequest) -> HttpResponse {
 
     let (head_sha, file_count, symbol_count, edge_count) = match open_db(&db_path) {
         Ok(conn) => {
-            let sha = get_meta(&conn, "last_indexed_sha").unwrap_or(None);
+            let sha = get_meta(&conn, "indexed_head_sha")
+                .unwrap_or(None)
+                .or_else(|| get_meta(&conn, "last_indexed_sha").unwrap_or(None));
             let totals = count_totals(&conn).unwrap_or((0, 0, 0));
             (sha, totals.0, totals.1, totals.2)
         }
@@ -403,7 +405,12 @@ fn handle_stats(store: &CacheStore, req: &HttpRequest) -> HttpResponse {
     };
 
     let registry = LanguageRegistry::default();
-    let overlay = match build_hot_overlay(&root_path, &registry, &custom_ignores) {
+    let overlay = match build_hot_overlay_with_head(
+        &root_path,
+        &registry,
+        &custom_ignores,
+        head_sha.as_deref(),
+    ) {
         Ok(ov) => ov,
         Err(err) => return error_to_response(err),
     };
@@ -470,10 +477,15 @@ fn browse_symbols(
     limit: usize,
 ) -> Result<Vec<SymbolHit>, FaggioError> {
     let registry = LanguageRegistry::default();
-    let overlay = build_hot_overlay(
+    let conn = open_db(&repo.db_path)?;
+    let head_sha = get_meta(&conn, "indexed_head_sha")
+        .unwrap_or(None)
+        .or_else(|| get_meta(&conn, "last_indexed_sha").unwrap_or(None));
+    let overlay = build_hot_overlay_with_head(
         &repo.root_path,
         &registry,
         &repo.custom_ignores,
+        head_sha.as_deref(),
     )?;
 
     let mut hits = Vec::new();
@@ -496,7 +508,6 @@ fn browse_symbols(
         });
     }
 
-    let conn = open_db(&repo.db_path)?;
     let mut stmt = conn.prepare(
         "SELECT s.id, s.fqn, s.short_name, s.kind, s.signature, f.rel_path, s.start_line, s.end_line
          FROM symbols s
@@ -584,18 +595,22 @@ fn handle_trace(store: &CacheStore, req: &HttpRequest) -> HttpResponse {
         Err(err) => return error_to_response(err),
     };
 
+    let conn = match open_db(&repo.db_path) {
+        Ok(c) => c,
+        Err(err) => return error_to_response(err),
+    };
+    let head_sha = get_meta(&conn, "indexed_head_sha")
+        .unwrap_or(None)
+        .or_else(|| get_meta(&conn, "last_indexed_sha").unwrap_or(None));
+
     let registry = LanguageRegistry::default();
-    let overlay = match build_hot_overlay(
+    let overlay = match build_hot_overlay_with_head(
         &repo.root_path,
         &registry,
         &repo.custom_ignores,
+        head_sha.as_deref(),
     ) {
         Ok(ov) => ov,
-        Err(err) => return error_to_response(err),
-    };
-
-    let conn = match open_db(&repo.db_path) {
-        Ok(c) => c,
         Err(err) => return error_to_response(err),
     };
 
@@ -813,7 +828,9 @@ fn lookup_node_meta(
         .filter(|s| !s.is_empty())
         .unwrap_or(fqn)
         .to_string();
-    let kind = if fqn.starts_with("web.xml:") || fqn.starts_with('/') {
+    let kind = if fqn.contains(":listener:") {
+        "xml_listener".to_string()
+    } else if fqn.starts_with("web.xml:") || fqn.contains(".xml:") || fqn.starts_with('/') {
         "xml_endpoint".to_string()
     } else {
         "external".to_string()

@@ -1,6 +1,6 @@
 use std::fmt::Write as _;
 use std::io::{BufRead, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use serde_json::{json, Value};
@@ -8,13 +8,19 @@ use serde_json::{json, Value};
 use crate::error::FaggioError;
 use crate::index_engine::index_repository;
 use crate::lang::LanguageRegistry;
-use crate::query::{read_symbol, search_symbols, trace_impact, TraceDirection};
-use crate::registry::CacheStore;
+use crate::path_norm::{canonical_root, strip_windows_verbatim};
+use crate::query::{
+    format_callee_line, format_trace_hop_line, read_symbol_with_options,
+    search_symbols_with_options, trace_impact_with_options, TraceDirection, DEFAULT_MIN_CONFIDENCE,
+    DEFAULT_SEARCH_LIMIT, MAX_SEARCH_LIMIT,
+};
+use crate::registry::{CacheStore, RegisteredRepo, RepoEntry};
 use crate::store::{record_event, EventSourceGuard, NewEvent};
 use crate::{ensure_indexed, generate_skeletons_with_telemetry, lookup_repo};
 
 const PROTOCOL_VERSION: &str = "2024-11-05";
 const MAX_TOOL_OUTPUT_CHARS: usize = 16_000;
+const MAX_SKELETON_MCP_BYTES: usize = 8 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Framing {
@@ -338,7 +344,8 @@ fn exec_skeleton(
     let report = generate_skeletons_with_telemetry(store, Path::new(path_str), &registry)?;
 
     let mut out = String::new();
-    for file in &report.files {
+    let total_files = report.files.len();
+    for (idx, file) in report.files.iter().enumerate() {
         let err_tag = if file.has_parse_errors {
             ", parse_errors=true"
         } else {
@@ -355,8 +362,9 @@ fn exec_skeleton(
                 file.reduction_pct
             );
         } else {
+            let mut chunk = String::new();
             let _ = writeln!(
-                out,
+                chunk,
                 "=== {} [{}] ({} -> {} tok, {:.1}% reduction{err_tag}) ===",
                 file.rel_path,
                 file.language,
@@ -364,10 +372,18 @@ fn exec_skeleton(
                 file.est_skeleton_tokens,
                 file.reduction_pct
             );
-            out.push_str(&file.skeleton_text);
+            chunk.push_str(&file.skeleton_text);
             if !file.skeleton_text.ends_with('\n') {
-                out.push('\n');
+                chunk.push('\n');
             }
+            if idx > 0 && out.len() + chunk.len() > MAX_SKELETON_MCP_BYTES {
+                let _ = writeln!(
+                    out,
+                    "... [showing {idx} of {total_files} files (~8 KB skeleton budget); target a narrower path for remaining files]"
+                );
+                break;
+            }
+            out.push_str(&chunk);
         }
     }
 
@@ -383,6 +399,128 @@ fn exec_skeleton(
     Ok(out)
 }
 
+enum RepoLookup {
+    Ready {
+        repo: RepoEntry,
+        path_filter: Option<PathBuf>,
+    },
+    Diagnostic(String),
+}
+
+fn resolve_repo_and_path(
+    store: &CacheStore,
+    args: &serde_json::Map<String, Value>,
+) -> Result<RepoLookup, FaggioError> {
+    let path_arg = args
+        .get("path")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let repo_arg = args
+        .get("repo")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    if let Some(repo_str) = repo_arg {
+        let repo = ensure_indexed(store, Path::new(repo_str))?;
+        return Ok(RepoLookup::Ready {
+            repo,
+            path_filter: path_arg.map(PathBuf::from),
+        });
+    }
+
+    let path_str = path_arg.unwrap_or(".");
+    if path_str == "." {
+        let repo = ensure_indexed(store, Path::new("."))?;
+        return Ok(RepoLookup::Ready {
+            repo,
+            path_filter: None,
+        });
+    }
+
+    let raw_path = Path::new(path_str);
+    if let Ok(reg) = lookup_repo(store, raw_path) {
+        let repo = if reg.db_path.exists() {
+            RepoEntry::from(reg)
+        } else {
+            ensure_indexed(store, &reg.root_path)?
+        };
+        let path_filter = if raw_path.exists() {
+            let canon_target = strip_windows_verbatim(std::fs::canonicalize(raw_path)?);
+            if canon_target == repo.root_path {
+                None
+            } else {
+                Some(raw_path.to_path_buf())
+            }
+        } else {
+            Some(raw_path.to_path_buf())
+        };
+        return Ok(RepoLookup::Ready { repo, path_filter });
+    }
+
+    if let Ok(cwd_reg) = lookup_repo(store, Path::new(".")) {
+        if raw_path.is_relative() {
+            let repo = if cwd_reg.db_path.exists() {
+                RepoEntry::from(cwd_reg)
+            } else {
+                ensure_indexed(store, &cwd_reg.root_path)?
+            };
+            return Ok(RepoLookup::Ready {
+                repo,
+                path_filter: Some(raw_path.to_path_buf()),
+            });
+        }
+        return Ok(RepoLookup::Diagnostic(format!(
+            "Note: path '{path_str}' is not under the indexed root ({}); no symbols indexed here",
+            cwd_reg.root_path.display()
+        )));
+    }
+
+    let cwd_same_root = match (canonical_root(Path::new(".")), canonical_root(raw_path)) {
+        (Ok(cwd_root), Ok(target_root)) => cwd_root == target_root,
+        _ => false,
+    };
+    let registered = store.list_repos()?;
+    if cwd_same_root || registered.is_empty() {
+        let repo = ensure_indexed(store, raw_path)?;
+        let path_filter = if raw_path.exists() {
+            let canon_target = strip_windows_verbatim(std::fs::canonicalize(raw_path)?);
+            if canon_target == repo.root_path {
+                None
+            } else {
+                Some(raw_path.to_path_buf())
+            }
+        } else {
+            Some(raw_path.to_path_buf())
+        };
+        return Ok(RepoLookup::Ready { repo, path_filter });
+    }
+
+    let active_root = pick_best_registered_repo(&registered, raw_path)
+        .map(|r| r.root_path.clone())
+        .unwrap_or_else(|| registered[0].root_path.clone());
+    Ok(RepoLookup::Diagnostic(format!(
+        "Note: path '{path_str}' is not under the indexed root ({}); no symbols indexed here",
+        active_root.display()
+    )))
+}
+
+fn pick_best_registered_repo<'a>(
+    repos: &'a [RegisteredRepo],
+    raw_path: &Path,
+) -> Option<&'a RegisteredRepo> {
+    repos.iter().max_by_key(|repo| {
+        let common_depth = repo
+            .root_path
+            .components()
+            .zip(raw_path.components())
+            .take_while(|(a, b)| a == b)
+            .count();
+        (common_depth, repo.last_indexed_unix)
+    })
+}
+
 fn exec_search(
     store: &CacheStore,
     args: &serde_json::Map<String, Value>,
@@ -395,31 +533,57 @@ fn exec_search(
     let limit = args
         .get("limit")
         .and_then(Value::as_u64)
-        .map(|n| n as usize)
-        .unwrap_or(20);
-    let path_str = args.get("path").and_then(Value::as_str).unwrap_or(".");
+        .map(|n| (n as usize).clamp(1, MAX_SEARCH_LIMIT))
+        .unwrap_or(DEFAULT_SEARCH_LIMIT);
 
-    let repo = ensure_indexed(store, Path::new(path_str))?;
-    let hits = search_symbols(
+    let (repo, path_filter) = match resolve_repo_and_path(store, args)? {
+        RepoLookup::Ready { repo, path_filter } => (repo, path_filter),
+        RepoLookup::Diagnostic(note) => return Ok(note),
+    };
+
+    let result = search_symbols_with_options(
         &repo.root_path,
         &repo.db_path,
         &repo.custom_ignores,
         query,
         kind,
         limit,
+        path_filter.as_deref(),
     )?;
 
-    if hits.is_empty() {
-        return Ok(format!("No symbols matched '{query}'."));
+    if let Some(note) = result.diagnostic {
+        if let Some(warn) = result.overlay_warning {
+            return Ok(format!("overlay_warning: {warn}\n{note}"));
+        }
+        return Ok(note);
+    }
+
+    if result.hits.is_empty() {
+        let base = format!("No symbols matched '{query}'.");
+        if let Some(warn) = result.overlay_warning {
+            return Ok(format!("overlay_warning: {warn}\n{base}"));
+        }
+        return Ok(base);
     }
 
     let mut out = String::new();
-    for hit in hits {
+    if let Some(warn) = result.overlay_warning {
+        let _ = writeln!(out, "overlay_warning: {warn}");
+    }
+    let shown = result.hits.len();
+    for hit in result.hits {
         let dirty = if hit.is_dirty { " [dirty]" } else { "" };
         let _ = writeln!(
             out,
             "[{}]{dirty} {} ({}:{}-{}) | {}",
             hit.kind, hit.fqn, hit.rel_path, hit.start_line, hit.end_line, hit.signature
+        );
+    }
+    if result.total_matches > shown {
+        let _ = writeln!(
+            out,
+            "... [showing {shown} of {} matches; refine with kind, path, or higher limit]",
+            result.total_matches
         );
     }
     Ok(out.trim_end().to_string())
@@ -437,54 +601,70 @@ fn exec_symbol(
         .get("callees")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let path_str = args.get("path").and_then(Value::as_str).unwrap_or(".");
+    let min_confidence = args
+        .get("min_confidence")
+        .and_then(Value::as_i64)
+        .map(|n| n as i32)
+        .unwrap_or(DEFAULT_MIN_CONFIDENCE);
 
-    let repo = ensure_indexed(store, Path::new(path_str))?;
-    let slices = read_symbol(
+    let (repo, path_filter) = match resolve_repo_and_path(store, args)? {
+        RepoLookup::Ready { repo, path_filter } => (repo, path_filter),
+        RepoLookup::Diagnostic(note) => return Ok(note),
+    };
+
+    let result = read_symbol_with_options(
         &repo.root_path,
         &repo.db_path,
         &repo.custom_ignores,
         fqn,
         callees,
+        min_confidence,
+        path_filter.as_deref(),
     )?;
 
-    if slices.is_empty() {
+    if let Some(note) = result.diagnostic {
+        if let Some(warn) = result.overlay_warning {
+            return Ok(format!("overlay_warning: {warn}\n{note}"));
+        }
+        return Ok(note);
+    }
+
+    if result.slices.is_empty() {
+        if let Some(warn) = result.overlay_warning {
+            return Err(FaggioError::GraphError(format!(
+                "symbol '{fqn}' not found (overlay_warning: {warn})"
+            )));
+        }
         return Err(FaggioError::GraphError(format!(
             "symbol '{fqn}' not found"
         )));
     }
 
     let mut out = String::new();
-    for slice in slices {
+    if let Some(warn) = result.overlay_warning {
+        let _ = writeln!(out, "overlay_warning: {warn}");
+    }
+    for slice in result.slices {
         let dirty = if slice.is_dirty { " [dirty]" } else { "" };
+        let trunc = if slice.truncated { " [truncated]" } else { "" };
         let _ = writeln!(
             out,
-            "=== {} [{}]{dirty} ({}:{}-{}) ===",
+            "=== {} [{}]{dirty}{trunc} ({}:{}-{}) ===",
             slice.fqn, slice.kind, slice.rel_path, slice.start_line, slice.end_line
         );
         out.push_str(&slice.source_text);
         if !slice.source_text.ends_with('\n') {
             out.push('\n');
         }
-        if callees && !slice.callees.is_empty() {
+        if callees && (!slice.callees.is_empty() || slice.callees_truncation_note.is_some()) {
             out.push_str("Callees:\n");
             for c in &slice.callees {
-                match (&c.resolved_fqn, &c.signature, &c.rel_path, c.start_line) {
-                    (Some(rfqn), Some(sig), Some(rel), Some(line)) => {
-                        let _ = writeln!(
-                            out,
-                            "  [{} conf={}] {} ({}:{}) :: {}",
-                            c.edge_type, c.confidence, rfqn, rel, line, sig
-                        );
-                    }
-                    _ => {
-                        let _ = writeln!(
-                            out,
-                            "  [{} conf={}] {}",
-                            c.edge_type, c.confidence, c.target_ref
-                        );
-                    }
-                }
+                out.push_str(&format_callee_line(c));
+                out.push('\n');
+            }
+            if let Some(ref note) = slice.callees_truncation_note {
+                out.push_str(note);
+                out.push('\n');
             }
         }
     }
@@ -519,38 +699,54 @@ fn exec_trace(
         .and_then(Value::as_u64)
         .map(|n| n as usize)
         .unwrap_or(2);
-    let path_str = args.get("path").and_then(Value::as_str).unwrap_or(".");
+    let min_confidence = args
+        .get("min_confidence")
+        .and_then(Value::as_i64)
+        .map(|n| n as i32)
+        .unwrap_or(DEFAULT_MIN_CONFIDENCE);
 
-    let repo = ensure_indexed(store, Path::new(path_str))?;
-    let trace = trace_impact(
+    let (repo, path_filter) = match resolve_repo_and_path(store, args)? {
+        RepoLookup::Ready { repo, path_filter } => (repo, path_filter),
+        RepoLookup::Diagnostic(note) => return Ok(note),
+    };
+
+    let result = trace_impact_with_options(
         &repo.root_path,
         &repo.db_path,
         &repo.custom_ignores,
         fqn,
         direction,
         hops,
+        min_confidence,
+        path_filter.as_deref(),
     )?;
 
-    if trace.is_empty() {
-        return Ok(format!("No trace paths found for '{fqn}'."));
+    if let Some(note) = result.diagnostic {
+        if let Some(warn) = result.overlay_warning {
+            return Ok(format!("overlay_warning: {warn}\n{note}"));
+        }
+        return Ok(note);
+    }
+
+    if result.hops.is_empty() {
+        let base = format!("No trace paths found for '{fqn}'.");
+        if let Some(warn) = result.overlay_warning {
+            return Ok(format!("overlay_warning: {warn}\n{base}"));
+        }
+        return Ok(base);
     }
 
     let mut out = String::new();
-    for hop in trace {
-        let dirty = if hop.is_dirty { " [dirty]" } else { "" };
-        let _ = writeln!(
-            out,
-            "[hop {} {} | {} conf={}]{dirty} {} -> {} [{}] ({}:{})",
-            hop.hop,
-            hop.direction,
-            hop.edge_type,
-            hop.confidence,
-            hop.source_fqn,
-            hop.target_fqn,
-            hop.target_kind,
-            hop.rel_path,
-            hop.start_line
-        );
+    if let Some(warn) = result.overlay_warning {
+        let _ = writeln!(out, "overlay_warning: {warn}");
+    }
+    for hop in &result.hops {
+        out.push_str(&format_trace_hop_line(hop));
+        out.push('\n');
+    }
+    if let Some(ref note) = result.truncation_note {
+        out.push_str(note);
+        out.push('\n');
     }
     Ok(out.trim_end().to_string())
 }
@@ -641,7 +837,7 @@ fn tool_definitions() -> Value {
                 "properties": {
                     "query": { "type": "string", "description": "Search query text or identifier" },
                     "kind": { "type": "string", "description": "Optional symbol kind filter (class, interface, method, field, xml_endpoint)" },
-                    "limit": { "type": "integer", "description": "Maximum number of hits", "default": 20 },
+                    "limit": { "type": "integer", "description": "Maximum number of hits (default 20, max 100)", "default": 20, "minimum": 1, "maximum": 100 },
                     "path": { "type": "string", "description": "Repository path (defaults to '.')", "default": "." }
                 },
                 "required": ["query"]
@@ -649,13 +845,14 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "faggio_symbol",
-            "description": "Reads exact source bytes of a class, method, field, or XML endpoint from disk, optionally appending callee signatures.",
+            "description": "Reads exact source bytes of a class, method, field, or XML endpoint from disk, optionally appending callee signatures. callees defaults to false; keep false unless you specifically need high-confidence outgoing calls.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "fqn": { "type": "string", "description": "Fully qualified name or short symbol name" },
                     "callees": { "type": "boolean", "description": "Include outgoing callee/interface/XML target signatures", "default": false },
-                    "path": { "type": "string", "description": "Repository path (defaults to '.')", "default": "." }
+                    "min_confidence": { "type": "integer", "description": "Minimum edge confidence (0..100; default 85 skips low-confidence name-only CALLS) when callees=true", "default": 85, "minimum": 0, "maximum": 100 },
+                    "path": { "type": "string", "description": "Repository path or subpath filter (defaults to '.')", "default": "." }
                 },
                 "required": ["fqn"]
             }
@@ -669,7 +866,8 @@ fn tool_definitions() -> Value {
                     "fqn": { "type": "string", "description": "Fully qualified name or short symbol name" },
                     "direction": { "type": "string", "enum": ["up", "down", "both"], "description": "Traversal direction", "default": "both" },
                     "hops": { "type": "integer", "description": "Maximum hops (1..=5)", "default": 2 },
-                    "path": { "type": "string", "description": "Repository path (defaults to '.')", "default": "." }
+                    "min_confidence": { "type": "integer", "description": "Minimum edge confidence (0..100; default 85 skips low-confidence name-only CALLS)", "default": 85, "minimum": 0, "maximum": 100 },
+                    "path": { "type": "string", "description": "Repository path or subpath filter (defaults to '.')", "default": "." }
                 },
                 "required": ["fqn"]
             }

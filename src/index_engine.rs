@@ -68,7 +68,8 @@ pub fn index_repository_with_registry(
     let ignores_changed = merged_ignores != registered.custom_ignores;
 
     let mut conn = store::open_db(&registered.db_path)?;
-    let last_indexed_sha = store::get_meta(&conn, "last_indexed_sha")?;
+    let last_indexed_sha = store::get_meta(&conn, "indexed_head_sha")?
+        .or(store::get_meta(&conn, "last_indexed_sha")?);
     let head_sha = git_head_sha(&registered.root_path);
     let now_unix = current_unix_i64();
 
@@ -161,8 +162,10 @@ pub fn index_repository_with_registry(
 
             if let Some(ref sha) = head_sha {
                 store::set_meta(&tx, "last_indexed_sha", sha)?;
+                store::set_meta(&tx, "indexed_head_sha", sha)?;
             } else {
                 store::delete_meta(&tx, "last_indexed_sha")?;
+                store::delete_meta(&tx, "indexed_head_sha")?;
             }
 
             let (total_files, total_symbols, total_edges) = store::count_totals(&tx)?;
@@ -254,8 +257,10 @@ pub fn index_repository_with_registry(
 
             if let Some(ref sha) = head_sha {
                 store::set_meta(&tx, "last_indexed_sha", sha)?;
+                store::set_meta(&tx, "indexed_head_sha", sha)?;
             } else {
                 store::delete_meta(&tx, "last_indexed_sha")?;
+                store::delete_meta(&tx, "indexed_head_sha")?;
             }
 
             let (total_files, total_symbols, total_edges) = store::count_totals(&tx)?;
@@ -319,8 +324,8 @@ fn parse_file_at(
     })?;
     let bytes = std::fs::read(&abs)?;
     let hash_hex = format!("{:016x}", xxh3_64(&bytes));
-    let graph = lang.extract_graph(rel_path, &bytes)?;
     let norm_rel = to_rel_unix(repo_root, &abs).unwrap_or_else(|_| rel_path.replace('\\', "/"));
+    let graph = lang.extract_graph(&norm_rel, &bytes)?;
 
     Ok(ParsedFileRecord {
         rel_path: norm_rel,
