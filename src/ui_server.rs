@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use rusqlite::params;
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 use xxhash_rust::xxh3::xxh3_64;
 
@@ -17,7 +17,8 @@ use crate::lang::{LanguageRegistry, SkeletonResult};
 use crate::overlay::{build_hot_overlay_with_head, HotOverlay};
 use crate::path_norm::canonical_root;
 use crate::query::{
-    read_symbol, search_symbols, trace_impact, SymbolHit, SymbolSlice, TraceDirection, TraceHop,
+    build_fts5_query, escape_like, read_symbol, search_symbols, trace_impact, SymbolHit,
+    SymbolSlice, TraceDirection, TraceHop,
 };
 use crate::registry::{CacheStore, RegisteredRepo};
 use crate::store::{
@@ -284,6 +285,43 @@ pub struct IndexApiResponse {
     pub report: IndexReport,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct GraphNodeDto {
+    pub id: String,
+    pub fqn: String,
+    pub short_name: String,
+    pub kind: String,
+    pub rel_path: String,
+    pub start_line: usize,
+    pub effects: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub derived_effects: Vec<String>,
+    pub mutates: String,
+    pub transforms: String,
+    pub fan_in: usize,
+    pub fan_out: usize,
+    pub is_entrypoint: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct GraphLinkDto {
+    pub source: String,
+    pub target: String,
+    pub edge_type: String,
+    pub flow_kind: String,
+    pub flow_meta: String,
+    pub confidence: i32,
+    pub hop: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct GraphApiResponse {
+    pub root_id: String,
+    pub truncated: bool,
+    pub nodes: Vec<GraphNodeDto>,
+    pub links: Vec<GraphLinkDto>,
+}
+
 pub fn generate_session_token() -> String {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -376,6 +414,7 @@ fn dispatch_api(store: &CacheStore, req: &HttpRequest) -> HttpResponse {
         ("GET", "/api/stats") => handle_stats(store, req),
         ("GET", "/api/search") => handle_search(store, req),
         ("GET", "/api/trace") => handle_trace(store, req),
+        ("GET", "/api/graph") => handle_graph(store, req),
         ("GET", "/api/symbol") => handle_symbol(store, req),
         ("GET", "/api/logs") => handle_logs(store, req),
         ("POST", "/api/index") => handle_index(store, req),
@@ -550,6 +589,468 @@ fn browse_symbols(
 
     hits.truncate(limit);
     Ok(hits)
+}
+
+fn handle_graph(store: &CacheStore, req: &HttpRequest) -> HttpResponse {
+    let repo = match resolve_repo_for_request(store, req) {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
+
+    let symbol_query = req.query_param("symbol").unwrap_or("").trim().to_string();
+    if symbol_query.is_empty() {
+        return HttpResponse::json_error(
+            400,
+            "Bad Request",
+            "Missing required 'symbol' query param",
+        );
+    }
+
+    let hops = req
+        .query_param("hops")
+        .and_then(|s| s.trim().parse::<i64>().ok())
+        .map(|n| n.clamp(1, 3) as usize)
+        .unwrap_or(2);
+
+    let dir_raw = req.query_param("direction").unwrap_or("both").trim();
+    let (include_in, include_out) = match dir_raw.to_ascii_lowercase().as_str() {
+        "" | "both" => (true, true),
+        "in" => (true, false),
+        "out" => (false, true),
+        other => {
+            return HttpResponse::json_error(
+                400,
+                "Bad Request",
+                &format!("Invalid direction '{other}': expected in, out, or both"),
+            );
+        }
+    };
+
+    let only_behavioral = parse_bool_param(req.query_param("only_behavioral"));
+    let bubble_effects = parse_bool_param(req.query_param("bubble_effects"));
+    let limit = req
+        .query_param("limit")
+        .and_then(|s| s.trim().parse::<i64>().ok())
+        .map(|n| n.clamp(10, 300) as usize)
+        .unwrap_or(150);
+
+    let conn = match open_db(&repo.db_path) {
+        Ok(c) => c,
+        Err(err) => return error_to_response(err),
+    };
+
+    match query_bounded_graph(
+        &conn,
+        &symbol_query,
+        hops,
+        include_in,
+        include_out,
+        only_behavioral,
+        bubble_effects,
+        limit,
+    ) {
+        Ok(resp) => HttpResponse::json(200, "OK", &resp),
+        Err(err) => error_to_response(err),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn query_bounded_graph(
+    conn: &Connection,
+    symbol_query: &str,
+    hops: usize,
+    include_in: bool,
+    include_out: bool,
+    only_behavioral: bool,
+    bubble_effects: bool,
+    limit: usize,
+) -> Result<GraphApiResponse, FaggioError> {
+    let Some(root_node) = resolve_graph_root(conn, symbol_query)? else {
+        return Ok(GraphApiResponse {
+            root_id: String::new(),
+            truncated: false,
+            nodes: Vec::new(),
+            links: Vec::new(),
+        });
+    };
+
+    let root_id = root_node.fqn.clone();
+    let mut nodes = vec![root_node];
+    let mut node_index: HashMap<String, usize> = HashMap::new();
+    node_index.insert(root_id.clone(), 0);
+
+    let mut links: Vec<GraphLinkDto> = Vec::new();
+    let mut seen_links: HashSet<(String, String, String)> = HashSet::new();
+    let mut truncated = false;
+    let max_links = limit.saturating_mul(4);
+
+    let out_sql = if only_behavioral {
+        "SELECT e.source_fqn, e.target_fqn, e.edge_type, e.flow_kind, e.flow_meta, e.confidence
+         FROM edges e
+         WHERE e.source_fqn = ?1
+           AND (
+               e.flow_kind IN ('MUTATES_PARAM', 'TRANSFORMS_TO', 'WRITES_FIELD', 'XML_MAPS_TO')
+               OR (
+                   e.flow_kind = 'CALLS'
+                   AND EXISTS (
+                       SELECT 1 FROM symbols t
+                       WHERE t.fqn = e.target_fqn AND t.effects != ''
+                   )
+               )
+           )
+         ORDER BY e.confidence DESC, e.flow_kind ASC, e.target_fqn ASC"
+    } else {
+        "SELECT e.source_fqn, e.target_fqn, e.edge_type, e.flow_kind, e.flow_meta, e.confidence
+         FROM edges e
+         WHERE e.source_fqn = ?1
+         ORDER BY e.confidence DESC, e.flow_kind ASC, e.target_fqn ASC"
+    };
+
+    let in_sql = if only_behavioral {
+        "SELECT e.source_fqn, e.target_fqn, e.edge_type, e.flow_kind, e.flow_meta, e.confidence
+         FROM edges e
+         WHERE e.target_fqn = ?1
+           AND (
+               e.flow_kind IN ('MUTATES_PARAM', 'TRANSFORMS_TO', 'WRITES_FIELD', 'XML_MAPS_TO')
+               OR (
+                   e.flow_kind = 'CALLS'
+                   AND EXISTS (
+                       SELECT 1 FROM symbols t
+                       WHERE t.fqn = e.target_fqn AND t.effects != ''
+                   )
+               )
+           )
+         ORDER BY e.confidence DESC, e.flow_kind ASC, e.source_fqn ASC"
+    } else {
+        "SELECT e.source_fqn, e.target_fqn, e.edge_type, e.flow_kind, e.flow_meta, e.confidence
+         FROM edges e
+         WHERE e.target_fqn = ?1
+         ORDER BY e.confidence DESC, e.flow_kind ASC, e.source_fqn ASC"
+    };
+
+    let mut out_stmt = conn.prepare(out_sql)?;
+    let mut in_stmt = conn.prepare(in_sql)?;
+    let mut node_stmt = conn.prepare(
+        "SELECT s.fqn, s.short_name, s.kind, f.rel_path, s.start_line,
+                s.effects, s.mutates, s.transforms, s.fan_in, s.fan_out, s.is_entrypoint
+         FROM symbols s
+         JOIN files f ON f.id = s.file_id
+         WHERE s.fqn = ?1
+         ORDER BY f.rel_path, s.start_line
+         LIMIT 1",
+    )?;
+
+    let mut frontier: Vec<String> = vec![root_id.clone()];
+
+    for hop in 1..=hops {
+        if frontier.is_empty() {
+            break;
+        }
+        let mut next_frontier: Vec<String> = Vec::new();
+        let mut next_frontier_seen: HashSet<String> = HashSet::new();
+
+        for cur_fqn in &frontier {
+            let mut candidates: Vec<(String, String, String, String, String, i32)> = Vec::new();
+            if include_out {
+                collect_graph_edge_rows(&mut out_stmt, cur_fqn, &mut candidates)?;
+            }
+            if include_in {
+                collect_graph_edge_rows(&mut in_stmt, cur_fqn, &mut candidates)?;
+            }
+
+            for (src_fqn, dst_fqn, edge_type, flow_kind, flow_meta, confidence) in candidates {
+                let neighbor = if src_fqn == *cur_fqn {
+                    &dst_fqn
+                } else {
+                    &src_fqn
+                };
+
+                if !node_index.contains_key(neighbor) {
+                    if nodes.len() >= limit {
+                        truncated = true;
+                        continue;
+                    }
+                    let node_dto = fetch_or_synthesize_node(&mut node_stmt, neighbor)?;
+                    let idx = nodes.len();
+                    node_index.insert(neighbor.clone(), idx);
+                    nodes.push(node_dto);
+                    if next_frontier_seen.insert(neighbor.clone()) {
+                        next_frontier.push(neighbor.clone());
+                    }
+                }
+
+                if seen_links.insert((src_fqn.clone(), dst_fqn.clone(), edge_type.clone())) {
+                    if links.len() >= max_links {
+                        truncated = true;
+                        continue;
+                    }
+                    links.push(GraphLinkDto {
+                        source: src_fqn,
+                        target: dst_fqn,
+                        edge_type,
+                        flow_kind,
+                        flow_meta,
+                        confidence,
+                        hop,
+                    });
+                }
+            }
+        }
+
+        frontier = next_frontier;
+    }
+
+    if bubble_effects {
+        apply_bubble_effects(&mut nodes, &node_index, &links);
+    }
+
+    Ok(GraphApiResponse {
+        root_id,
+        truncated,
+        nodes,
+        links,
+    })
+}
+
+fn collect_graph_edge_rows(
+    stmt: &mut rusqlite::Statement<'_>,
+    fqn: &str,
+    out: &mut Vec<(String, String, String, String, String, i32)>,
+) -> Result<(), FaggioError> {
+    let rows = stmt.query_map(params![fqn], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, String>(3)?,
+            row.get::<_, String>(4)?,
+            row.get::<_, i32>(5)?,
+        ))
+    })?;
+    for row in rows {
+        out.push(row?);
+    }
+    Ok(())
+}
+
+fn map_graph_node_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<GraphNodeDto> {
+    let fqn: String = row.get(0)?;
+    Ok(GraphNodeDto {
+        id: fqn.clone(),
+        fqn,
+        short_name: row.get(1)?,
+        kind: row.get(2)?,
+        rel_path: row.get(3)?,
+        start_line: row.get::<_, i64>(4)?.max(0) as usize,
+        effects: row.get(5)?,
+        derived_effects: Vec::new(),
+        mutates: row.get(6)?,
+        transforms: row.get(7)?,
+        fan_in: row.get::<_, i64>(8)?.max(0) as usize,
+        fan_out: row.get::<_, i64>(9)?.max(0) as usize,
+        is_entrypoint: row.get::<_, i64>(10)? != 0,
+    })
+}
+
+fn fetch_or_synthesize_node(
+    node_stmt: &mut rusqlite::Statement<'_>,
+    fqn: &str,
+) -> Result<GraphNodeDto, FaggioError> {
+    if let Some(found) = node_stmt.query_row(params![fqn], map_graph_node_row).optional()? {
+        return Ok(found);
+    }
+    let short_name = fqn
+        .rsplit(['.', ':'])
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(fqn)
+        .to_string();
+    let kind = if fqn.contains(":listener:") {
+        "xml_listener".to_string()
+    } else if fqn.starts_with("web.xml:") || fqn.contains(".xml:") || fqn.starts_with('/') {
+        "xml_endpoint".to_string()
+    } else {
+        "external".to_string()
+    };
+    Ok(GraphNodeDto {
+        id: fqn.to_string(),
+        fqn: fqn.to_string(),
+        short_name,
+        kind,
+        rel_path: String::new(),
+        start_line: 0,
+        effects: String::new(),
+        derived_effects: Vec::new(),
+        mutates: String::new(),
+        transforms: String::new(),
+        fan_in: 0,
+        fan_out: 0,
+        is_entrypoint: false,
+    })
+}
+
+fn resolve_graph_root(
+    conn: &Connection,
+    symbol_query: &str,
+) -> Result<Option<GraphNodeDto>, FaggioError> {
+    let base_select = "SELECT s.fqn, s.short_name, s.kind, f.rel_path, s.start_line,
+                              s.effects, s.mutates, s.transforms, s.fan_in, s.fan_out, s.is_entrypoint
+                       FROM symbols s
+                       JOIN files f ON f.id = s.file_id";
+
+    // 1. Exact FQN match
+    if let Some(node) = conn
+        .query_row(
+            &format!("{base_select} WHERE s.fqn = ?1 ORDER BY f.rel_path, s.start_line LIMIT 1"),
+            params![symbol_query],
+            map_graph_node_row,
+        )
+        .optional()?
+    {
+        return Ok(Some(node));
+    }
+
+    // 2. Exact short_name match
+    if let Some(node) = conn
+        .query_row(
+            &format!(
+                "{base_select} WHERE s.short_name = ?1 ORDER BY f.rel_path, s.start_line LIMIT 1"
+            ),
+            params![symbol_query],
+            map_graph_node_row,
+        )
+        .optional()?
+    {
+        return Ok(Some(node));
+    }
+
+    // 3. FTS5 fallback when query has no punctuation
+    let has_punctuation = !symbol_query
+        .chars()
+        .all(|c| c.is_alphanumeric() || c == '_' || c.is_whitespace());
+    if !has_punctuation {
+        if let Some(fts_expr) = build_fts5_query(symbol_query) {
+            let fts_sql = "SELECT s.fqn, s.short_name, s.kind, f.rel_path, s.start_line,
+                                  s.effects, s.mutates, s.transforms, s.fan_in, s.fan_out, s.is_entrypoint
+                           FROM symbols_fts fts
+                           JOIN symbols s ON s.id = fts.rowid
+                           JOIN files f ON f.id = s.file_id
+                           WHERE symbols_fts MATCH ?1
+                           ORDER BY bm25(symbols_fts), s.fqn
+                           LIMIT 1";
+            if let Ok(Some(node)) = conn
+                .query_row(fts_sql, params![fts_expr], map_graph_node_row)
+                .optional()
+            {
+                return Ok(Some(node));
+            }
+        }
+    }
+
+    // 4. Suffix and substring LIKE fallback (e.g. "Class.method" or "/charge")
+    let escaped = escape_like(symbol_query);
+    let dot_pat = format!("%.{escaped}");
+    let slash_pat = format!("%/{escaped}");
+    let colon_pat = format!("%:{escaped}");
+    if let Some(node) = conn
+        .query_row(
+            &format!(
+                "{base_select} WHERE (s.fqn LIKE ?1 ESCAPE '\\' OR s.fqn LIKE ?2 ESCAPE '\\' OR s.fqn LIKE ?3 ESCAPE '\\')
+                 ORDER BY f.rel_path, s.start_line LIMIT 1"
+            ),
+            params![dot_pat, slash_pat, colon_pat],
+            map_graph_node_row,
+        )
+        .optional()?
+    {
+        return Ok(Some(node));
+    }
+
+    let like_pat = format!("%{escaped}%");
+    let found = conn
+        .query_row(
+            &format!(
+                "{base_select} WHERE (s.fqn LIKE ?1 ESCAPE '\\' OR s.short_name LIKE ?1 ESCAPE '\\' OR s.signature LIKE ?1 ESCAPE '\\')
+                 ORDER BY s.fqn LIMIT 1"
+            ),
+            params![like_pat],
+            map_graph_node_row,
+        )
+        .optional()?;
+    Ok(found)
+}
+
+fn apply_bubble_effects(
+    nodes: &mut [GraphNodeDto],
+    node_index: &HashMap<String, usize>,
+    links: &[GraphLinkDto],
+) {
+    let direct: Vec<BTreeSet<String>> = nodes
+        .iter()
+        .map(|n| {
+            n.effects
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .collect();
+
+    let mut callers_of: Vec<Vec<usize>> = vec![Vec::new(); nodes.len()];
+    for link in links {
+        if matches!(link.edge_type.as_str(), "WRITES_FIELD" | "FIELD_TYPE") {
+            continue;
+        }
+        if let (Some(&src_idx), Some(&dst_idx)) =
+            (node_index.get(&link.source), node_index.get(&link.target))
+        {
+            if src_idx != dst_idx {
+                callers_of[dst_idx].push(src_idx);
+            }
+        }
+    }
+
+    // Hop 1: direct target effects -> immediate callers
+    let mut hop1_derived: Vec<BTreeSet<String>> = vec![BTreeSet::new(); nodes.len()];
+    for (target_idx, target_effects) in direct.iter().enumerate() {
+        if target_effects.is_empty() {
+            continue;
+        }
+        for &caller_idx in &callers_of[target_idx] {
+            for eff in target_effects {
+                if !direct[caller_idx].contains(eff) {
+                    hop1_derived[caller_idx].insert(eff.clone());
+                }
+            }
+        }
+    }
+
+    // Hop 2: hop-1 derived (plus direct) -> 2-hop callers
+    let mut all_derived = hop1_derived.clone();
+    for (mid_idx, mid_hop1) in hop1_derived.iter().enumerate() {
+        if mid_hop1.is_empty() && direct[mid_idx].is_empty() {
+            continue;
+        }
+        for &grandcaller_idx in &callers_of[mid_idx] {
+            for eff in mid_hop1.iter().chain(direct[mid_idx].iter()) {
+                if !direct[grandcaller_idx].contains(eff) {
+                    all_derived[grandcaller_idx].insert(eff.clone());
+                }
+            }
+        }
+    }
+
+    for (idx, derived_set) in all_derived.into_iter().enumerate() {
+        if derived_set.is_empty() {
+            continue;
+        }
+        let tags: Vec<String> = derived_set.into_iter().map(|e| format!("~{e}")).collect();
+        let mut combined: Vec<String> = direct[idx].iter().cloned().collect();
+        combined.extend(tags.iter().cloned());
+        nodes[idx].effects = combined.join(",");
+        nodes[idx].derived_effects = tags;
+    }
 }
 
 fn handle_trace(store: &CacheStore, req: &HttpRequest) -> HttpResponse {
@@ -1090,4 +1591,217 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
         diff |= x ^ y;
     }
     diff == 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use tempfile::TempDir;
+
+    #[test]
+    fn api_graph_clamps_hops_limits_filters_behavioral_and_bubbles_effects() {
+        let cache_dir = TempDir::new().expect("cache dir");
+        let repo_dir = TempDir::new().expect("repo dir");
+        let root = repo_dir.path();
+        fs::create_dir_all(root.join("src/com/acme")).expect("src dir");
+
+        fs::write(
+            root.join("src/com/acme/Chain.java"),
+            r#"package com.acme;
+
+import java.sql.Connection;
+
+public class Chain {
+    private Connection conn;
+    private int writeCounter;
+
+    public void entryHandler(Order order) {
+        midService(order);
+        pureHelper(order);
+    }
+
+    public void midService(Order order) {
+        mutateArg(order);
+        sinkSave(order);
+        pureHelper(order);
+    }
+
+    public void mutateArg(Order target) {
+        target.setStatus("OK");
+    }
+
+    public void pureHelper(Order ignored) {
+        leafPure();
+    }
+
+    public void leafPure() {}
+
+    public void sinkSave(Order order) throws Exception {
+        this.writeCounter++;
+        conn.prepareStatement("INSERT INTO orders VALUES (?)");
+    }
+
+    public void callerHop3(Order order) {
+        entryHandler(order);
+    }
+}
+"#,
+        )
+        .expect("write Chain.java");
+
+        let store_handle = CacheStore::with_base_dir(cache_dir.path());
+        let report = index_repository(&store_handle, root, &[], true).expect("index repo");
+        let token = generate_session_token();
+
+        // 1. hop clamping: hops=0 -> 1, hops=99 -> 3
+        let req_hop0 = HttpRequest::new(
+            "GET",
+            &format!(
+                "/api/graph?repo={}&symbol=com.acme.Chain.callerHop3&direction=out&hops=0",
+                report.repo.repo_hash
+            ),
+        )
+        .with_header("X-Faggio-Token", &token);
+        let resp_hop0 = handle_http_request(&store_handle, &token, &req_hop0);
+        assert_eq!(resp_hop0.status, 200);
+        let json_hop0: serde_json::Value = serde_json::from_slice(&resp_hop0.body).unwrap();
+        assert_eq!(json_hop0["root_id"], "com.acme.Chain.callerHop3");
+        // Clamped to 1 hop: callerHop3 -> entryHandler only (not midService)
+        let links_hop0 = json_hop0["links"].as_array().unwrap();
+        assert_eq!(links_hop0.len(), 1);
+        assert_eq!(links_hop0[0]["hop"], 1);
+        assert_eq!(links_hop0[0]["target"], "com.acme.Chain.entryHandler");
+
+        let req_hop99 = HttpRequest::new(
+            "GET",
+            &format!(
+                "/api/graph?repo={}&symbol=com.acme.Chain.callerHop3&direction=out&hops=99",
+                report.repo.repo_hash
+            ),
+        )
+        .with_header("X-Faggio-Token", &token);
+        let resp_hop99 = handle_http_request(&store_handle, &token, &req_hop99);
+        assert_eq!(resp_hop99.status, 200);
+        let json_hop99: serde_json::Value = serde_json::from_slice(&resp_hop99.body).unwrap();
+        let max_hop = json_hop99["links"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|l| l["hop"].as_u64().unwrap())
+            .max()
+            .unwrap_or(0);
+        assert_eq!(max_hop, 3, "hops must clamp to 3");
+        // 4th hop (mutateArg / sinkSave -> writeCounter) must NOT be reached from callerHop3
+        let node_ids: HashSet<&str> = json_hop99["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|n| n["id"].as_str().unwrap())
+            .collect();
+        assert!(node_ids.contains("com.acme.Chain.sinkSave"));
+        assert!(!node_ids.contains("com.acme.Chain.writeCounter"));
+
+        // 2. only_behavioral=true filters out plain CALLS (pureHelper) while keeping MUTATES_PARAM, WRITES_FIELD, and effectful CALLS
+        let req_beh = HttpRequest::new(
+            "GET",
+            &format!(
+                "/api/graph?repo={}&symbol=midService&direction=out&hops=3&only_behavioral=true",
+                report.repo.repo_hash
+            ),
+        )
+        .with_header("X-Faggio-Token", &token);
+        let resp_beh = handle_http_request(&store_handle, &token, &req_beh);
+        assert_eq!(resp_beh.status, 200);
+        let json_beh: serde_json::Value = serde_json::from_slice(&resp_beh.body).unwrap();
+        assert_eq!(json_beh["root_id"], "com.acme.Chain.midService");
+        let beh_links = json_beh["links"].as_array().unwrap();
+        assert!(!beh_links
+            .iter()
+            .any(|l| l["target"] == "com.acme.Chain.pureHelper"));
+        assert!(beh_links
+            .iter()
+            .any(|l| l["target"] == "com.acme.Chain.mutateArg" && l["flow_kind"] == "MUTATES_PARAM"));
+        assert!(beh_links
+            .iter()
+            .any(|l| l["target"] == "com.acme.Chain.sinkSave" && l["flow_kind"] == "CALLS"));
+        assert!(beh_links
+            .iter()
+            .any(|l| l["target"] == "com.acme.Chain.writeCounter" && l["flow_kind"] == "WRITES_FIELD"));
+
+        // 3. bubble_effects=true attaches ~DB_IO up to 2 hops without mutating SQLite
+        let req_bub = HttpRequest::new(
+            "GET",
+            &format!(
+                "/api/graph?repo={}&symbol=entryHandler&direction=out&hops=3&bubble_effects=true",
+                report.repo.repo_hash
+            ),
+        )
+        .with_header("X-Faggio-Token", &token);
+        let resp_bub = handle_http_request(&store_handle, &token, &req_bub);
+        assert_eq!(resp_bub.status, 200);
+        let json_bub: serde_json::Value = serde_json::from_slice(&resp_bub.body).unwrap();
+        let bub_nodes = json_bub["nodes"].as_array().unwrap();
+        let mid_node = bub_nodes
+            .iter()
+            .find(|n| n["id"] == "com.acme.Chain.midService")
+            .expect("midService node");
+        assert!(mid_node["effects"].as_str().unwrap().contains("~DB_IO"));
+        let entry_node = bub_nodes
+            .iter()
+            .find(|n| n["id"] == "com.acme.Chain.entryHandler")
+            .expect("entryHandler node");
+        assert!(entry_node["effects"].as_str().unwrap().contains("~DB_IO"));
+
+        let conn = open_db(&report.repo.db_path).expect("open db");
+        let db_entry_eff: String = conn
+            .query_row(
+                "SELECT effects FROM symbols WHERE fqn = 'com.acme.Chain.entryHandler'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(db_entry_eff, "", "bubble_effects must not mutate SQLite");
+    }
+
+    #[test]
+    fn api_graph_clamps_limit_and_reports_truncated() {
+        let cache_dir = TempDir::new().expect("cache dir");
+        let repo_dir = TempDir::new().expect("repo dir");
+        let root = repo_dir.path();
+        fs::create_dir_all(root.join("src/com/acme")).expect("src dir");
+
+        let mut methods = String::new();
+        let mut calls = String::new();
+        for i in 0..18 {
+            methods.push_str(&format!("    public void target{i:02}() {{}}\n"));
+            calls.push_str(&format!("        target{i:02}();\n"));
+        }
+        fs::write(
+            root.join("src/com/acme/Hub.java"),
+            format!(
+                "package com.acme;\npublic class Hub {{\n    public void start() {{\n{calls}    }}\n{methods}}}\n"
+            ),
+        )
+        .expect("write Hub.java");
+
+        let store_handle = CacheStore::with_base_dir(cache_dir.path());
+        let report = index_repository(&store_handle, root, &[], true).expect("index repo");
+        let token = generate_session_token();
+
+        // limit=2 must clamp up to 10, leaving truncated=true when 19 nodes exist
+        let req = HttpRequest::new(
+            "GET",
+            &format!(
+                "/api/graph?repo={}&symbol=com.acme.Hub.start&direction=out&hops=1&limit=2",
+                report.repo.repo_hash
+            ),
+        )
+        .with_header("X-Faggio-Token", &token);
+        let resp = handle_http_request(&store_handle, &token, &req);
+        assert_eq!(resp.status, 200);
+        let json: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(json["truncated"], true);
+        assert_eq!(json["nodes"].as_array().unwrap().len(), 10);
+    }
 }

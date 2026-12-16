@@ -1,6 +1,7 @@
 pub mod error;
 pub mod index_engine;
 pub mod lang;
+pub mod mad_sinks;
 pub mod mcp;
 pub mod overlay;
 pub mod path_norm;
@@ -35,10 +36,12 @@ pub use query::{
     SOFT_OUTPUT_BUDGET_BYTES,
 };
 pub use registry::{CacheStore, RegisteredRepo, RepoEntry};
+pub use mad_sinks::classify_sink;
 pub use ui_server::{
-    generate_session_token, handle_http_request, serve_ui, HttpRequest, HttpResponse,
-    IndexApiResponse, LogsApiResponse, ReposApiResponse, SearchApiResponse, StatsApiResponse,
-    SwimlaneEdge, SwimlaneNode, SymbolApiResponse, TraceApiResponse,
+    generate_session_token, handle_http_request, serve_ui, GraphApiResponse, GraphLinkDto,
+    GraphNodeDto, HttpRequest, HttpResponse, IndexApiResponse, LogsApiResponse, ReposApiResponse,
+    SearchApiResponse, StatsApiResponse, SwimlaneEdge, SwimlaneNode, SymbolApiResponse,
+    TraceApiResponse,
 };
 pub use store::{
     load_telemetry_summary, query_events, record_event, EventRecord, EventSourceGuard, NewEvent,

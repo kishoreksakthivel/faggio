@@ -485,11 +485,16 @@ fn pass2_extract_mappings(
                                 end_byte,
                                 start_line,
                                 end_line,
+                                effects: String::new(),
+                                mutates: String::new(),
+                                transforms: String::new(),
                             });
                             edges.push(RawEdge {
                                 source_fqn: fqn,
                                 target_ref: listener_class,
                                 edge_type: "XML_MAPS_TO".to_string(),
+                                flow_kind: "XML_MAPS_TO".to_string(),
+                                flow_meta: String::new(),
                                 confidence: 100,
                             });
                         }
@@ -536,12 +541,17 @@ fn emit_mapping_symbols(
             end_byte,
             start_line,
             end_line,
+            effects: String::new(),
+            mutates: String::new(),
+            transforms: String::new(),
         });
         if let Some(cls) = resolved_class {
             edges.push(RawEdge {
                 source_fqn: fqn,
                 target_ref: cls.to_string(),
                 edge_type: "XML_MAPS_TO".to_string(),
+                flow_kind: "XML_MAPS_TO".to_string(),
+                flow_meta: String::new(),
                 confidence: 100,
             });
         }

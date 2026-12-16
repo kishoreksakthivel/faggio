@@ -71,6 +71,10 @@ pub struct CalleeSignature {
     pub confidence: i32,
 }
 
+fn is_zero(v: &usize) -> bool {
+    *v == 0
+}
+
 /// Exact disk byte-slice and optional outgoing target signatures for a symbol.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SymbolSlice {
@@ -84,6 +88,16 @@ pub struct SymbolSlice {
     pub start_line: usize,
     pub end_line: usize,
     pub source_text: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub effects: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub mutates: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub transforms: String,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub fan_in: usize,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub fan_out: usize,
     pub callees: Vec<CalleeSignature>,
     #[serde(default)]
     pub callees_omitted: usize,
@@ -447,7 +461,8 @@ pub fn read_symbol_with_options(
                 ))
             })?;
 
-        let header_len = sym.fqn.len() + sym.kind.len() + sym.rel_path.len() + 64;
+        let behavior_len = sym.effects.len() + sym.mutates.len() + sym.transforms.len() + 32;
+        let header_len = sym.fqn.len() + sym.kind.len() + sym.rel_path.len() + behavior_len + 64;
         let is_first = slices.is_empty();
         let (source_text, truncated, expand_callees) = if overload_budget_exceeded {
             (
@@ -526,6 +541,11 @@ pub fn read_symbol_with_options(
             start_line: sym.start_line,
             end_line: sym.end_line,
             source_text,
+            effects: sym.effects,
+            mutates: sym.mutates,
+            transforms: sym.transforms,
+            fan_in: sym.fan_in,
+            fan_out: sym.fan_out,
             callees,
             callees_omitted,
             callees_truncation_note,
@@ -1339,11 +1359,21 @@ struct ResolvedSymbol {
     end_byte: usize,
     start_line: usize,
     end_line: usize,
+    effects: String,
+    mutates: String,
+    transforms: String,
+    fan_in: usize,
+    fan_out: usize,
     is_dirty: bool,
 }
 
 impl ResolvedSymbol {
-    fn from_overlay(sym: &OverlaySymbol) -> Self {
+    fn from_overlay(sym: &OverlaySymbol, overlay: &HotOverlay) -> Self {
+        let fan_out = overlay
+            .edges
+            .iter()
+            .filter(|e| e.source_fqn == sym.fqn && e.source_rel_path == sym.rel_path)
+            .count();
         Self {
             sqlite_id: None,
             fqn: sym.fqn.clone(),
@@ -1355,6 +1385,11 @@ impl ResolvedSymbol {
             end_byte: sym.end_byte,
             start_line: sym.start_line,
             end_line: sym.end_line,
+            effects: sym.effects.clone(),
+            mutates: sym.mutates.clone(),
+            transforms: sym.transforms.clone(),
+            fan_in: 0,
+            fan_out,
             is_dirty: true,
         }
     }
@@ -1366,7 +1401,8 @@ fn find_matching_symbols(
     target: &str,
 ) -> Result<Vec<ResolvedSymbol>, FaggioError> {
     let base_sql = "SELECT s.id, s.fqn, s.short_name, s.kind, s.signature, f.rel_path,
-                           s.start_byte, s.end_byte, s.start_line, s.end_line
+                           s.start_byte, s.end_byte, s.start_line, s.end_line,
+                           s.effects, s.mutates, s.transforms, s.fan_in, s.fan_out
                     FROM symbols s
                     JOIN files f ON f.id = s.file_id";
 
@@ -1375,7 +1411,7 @@ fn find_matching_symbols(
         .symbols
         .iter()
         .filter(|s| s.fqn == target)
-        .map(ResolvedSymbol::from_overlay)
+        .map(|s| ResolvedSymbol::from_overlay(s, overlay))
         .collect();
     let mut exact_stmt = conn.prepare(&format!(
         "{base_sql} WHERE s.fqn = ?1 ORDER BY f.rel_path, s.start_byte"
@@ -1395,7 +1431,7 @@ fn find_matching_symbols(
         .symbols
         .iter()
         .filter(|s| s.short_name == target)
-        .map(ResolvedSymbol::from_overlay)
+        .map(|s| ResolvedSymbol::from_overlay(s, overlay))
         .collect();
     let mut short_stmt = conn.prepare(&format!(
         "{base_sql} WHERE s.short_name = ?1 ORDER BY f.rel_path, s.start_byte"
@@ -1423,7 +1459,7 @@ fn find_matching_symbols(
                 || s.fqn.ends_with(&slash_suffix)
                 || s.fqn.ends_with(&colon_suffix)
         })
-        .map(ResolvedSymbol::from_overlay)
+        .map(|s| ResolvedSymbol::from_overlay(s, overlay))
         .collect();
     let escaped = escape_like(target);
     let dot_pat = format!("%.{escaped}");
@@ -1461,6 +1497,11 @@ fn collect_sqlite_symbols<P: rusqlite::Params>(
             end_byte: row.get::<_, i64>(7)? as usize,
             start_line: row.get::<_, i64>(8)? as usize,
             end_line: row.get::<_, i64>(9)? as usize,
+            effects: row.get(10)?,
+            mutates: row.get(11)?,
+            transforms: row.get(12)?,
+            fan_in: row.get::<_, i64>(13)?.max(0) as usize,
+            fan_out: row.get::<_, i64>(14)?.max(0) as usize,
             is_dirty: false,
         })
     })?;
@@ -2179,7 +2220,7 @@ fn map_symbol_hit(row: &rusqlite::Row<'_>) -> rusqlite::Result<SymbolHit> {
     })
 }
 
-fn build_fts5_query(raw: &str) -> Option<String> {
+pub(crate) fn build_fts5_query(raw: &str) -> Option<String> {
     let tokens: Vec<String> = raw
         .split_whitespace()
         .filter(|t| !t.is_empty())
@@ -2192,7 +2233,7 @@ fn build_fts5_query(raw: &str) -> Option<String> {
     }
 }
 
-fn escape_like(input: &str) -> String {
+pub(crate) fn escape_like(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for ch in input.chars() {
         match ch {

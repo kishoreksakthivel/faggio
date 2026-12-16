@@ -3663,3 +3663,353 @@ public class BatchJob{i:02} {{
     let full_txt = resps[3]["result"]["content"][0]["text"].as_str().unwrap();
     assert!(!full_txt.contains("... [showing "));
 }
+
+#[test]
+fn v12_behavioral_post_index_mcp_symbol_and_api_graph_end_to_end() {
+    let cache_dir = TempDir::new().expect("cache dir");
+    let repo_dir = TempDir::new().expect("repo dir");
+    let root = repo_dir.path();
+    fs::create_dir_all(root.join("src/com/acme/web")).expect("web dir");
+    fs::create_dir_all(root.join("src/com/acme/service")).expect("svc dir");
+    fs::create_dir_all(root.join("web/WEB-INF")).expect("WEB-INF dir");
+
+    fs::write(
+        root.join("src/com/acme/service/OrderValidator.java"),
+        r#"package com.acme.service;
+
+public class OrderValidator {
+    public void validate(Order order) {
+        order.setValidated(true);
+    }
+
+    public void pureCheck() {}
+}
+"#,
+    )
+    .expect("write OrderValidator.java");
+
+    fs::write(
+        root.join("src/com/acme/service/OrderMapper.java"),
+        r#"package com.acme.service;
+
+public class OrderMapper {
+    public OrderEntity toEntity(OrderRequest req) {
+        OrderEntity entity = new OrderEntity(req.getId());
+        return entity;
+    }
+}
+"#,
+    )
+    .expect("write OrderMapper.java");
+
+    fs::write(
+        root.join("src/com/acme/service/OrderDao.java"),
+        r#"package com.acme.service;
+
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+
+public class OrderDao {
+    private Connection conn;
+
+    public void save(OrderEntity entity) throws Exception {
+        PreparedStatement ps = conn.prepareStatement("INSERT INTO orders VALUES (?)");
+        ps.executeUpdate();
+    }
+}
+"#,
+    )
+    .expect("write OrderDao.java");
+
+    fs::write(
+        root.join("src/com/acme/web/CheckoutServlet.java"),
+        r#"package com.acme.web;
+
+import javax.servlet.http.HttpServletResponse;
+import com.acme.service.OrderValidator;
+import com.acme.service.OrderMapper;
+import com.acme.service.OrderDao;
+
+public class CheckoutServlet {
+    private String lastOrderId;
+    private OrderValidator validator;
+    private OrderMapper mapper;
+    private OrderDao dao;
+
+    public void doPost(OrderRequest req, Order order, HttpServletResponse resp) throws Exception {
+        this.lastOrderId = req.getId();
+        validator.validate(order);
+        validator.pureCheck();
+        OrderEntity entity = mapper.toEntity(req);
+        dao.save(entity);
+        resp.getWriter();
+    }
+}
+"#,
+    )
+    .expect("write CheckoutServlet.java");
+
+    fs::write(
+        root.join("web/WEB-INF/web.xml"),
+        r#"<web-app>
+    <servlet>
+        <servlet-name>CheckoutServlet</servlet-name>
+        <servlet-class>com.acme.web.CheckoutServlet</servlet-class>
+    </servlet>
+    <servlet-mapping>
+        <servlet-name>CheckoutServlet</servlet-name>
+        <url-pattern>/checkout</url-pattern>
+    </servlet-mapping>
+</web-app>
+"#,
+    )
+    .expect("write web.xml");
+
+    let store_handle = CacheStore::with_base_dir(cache_dir.path());
+    let report = index_repository(&store_handle, root, &[], true).expect("index repo");
+    let conn = store::open_db(&report.repo.db_path).expect("open db");
+
+    // 1. Verify is_entrypoint = 1 for XML_MAPS_TO target and 0 for non-entrypoint
+    let servlet_entry: i64 = conn
+        .query_row(
+            "SELECT is_entrypoint FROM symbols WHERE fqn = 'com.acme.web.CheckoutServlet'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let dao_entry: i64 = conn
+        .query_row(
+            "SELECT is_entrypoint FROM symbols WHERE fqn = 'com.acme.service.OrderDao'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(servlet_entry, 1);
+    assert_eq!(dao_entry, 0);
+
+    // 2. Verify single CALLS edge promoted in-place to MUTATES_PARAM (no duplicate edge!)
+    let mutates_edges: Vec<(String, String, String)> = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT edge_type, flow_kind, flow_meta
+                 FROM edges
+                 WHERE source_fqn = 'com.acme.web.CheckoutServlet.doPost'
+                   AND target_fqn = 'com.acme.service.OrderValidator.validate'",
+            )
+            .unwrap();
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect()
+    };
+    assert_eq!(mutates_edges.len(), 1);
+    assert_eq!(
+        mutates_edges[0],
+        (
+            "CALLS".to_string(),
+            "MUTATES_PARAM".to_string(),
+            "arg0".to_string()
+        )
+    );
+
+    // 3. Verify incremental re-index demotes MUTATES_PARAM back to CALLS if callee stops mutating
+    fs::write(
+        root.join("src/com/acme/service/OrderValidator.java"),
+        r#"package com.acme.service;
+
+public class OrderValidator {
+    public void validate(Order order) {
+        // read-only now
+    }
+
+    public void pureCheck() {}
+}
+"#,
+    )
+    .expect("update OrderValidator.java");
+    let inc_report = index_repository(&store_handle, root, &[], false).expect("incremental index");
+    assert_eq!(inc_report.mode, "hash_diff");
+    let flow_after_inc: String = conn
+        .query_row(
+            "SELECT flow_kind FROM edges
+             WHERE source_fqn = 'com.acme.web.CheckoutServlet.doPost'
+               AND target_fqn = 'com.acme.service.OrderValidator.validate'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(flow_after_inc, "CALLS");
+
+    // 4. Verify MCP faggio_symbol includes compact behavioral fields and omits empty ones
+    let root_str = root.to_string_lossy().into_owned();
+    let mcp_reqs = [
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": "faggio_symbol", "arguments": { "fqn": "com.acme.web.CheckoutServlet.doPost", "path": root_str } }
+        }),
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": { "name": "faggio_symbol", "arguments": { "fqn": "com.acme.service.OrderMapper.toEntity", "path": root_str } }
+        }),
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": { "name": "faggio_symbol", "arguments": { "fqn": "com.acme.service.OrderValidator.pureCheck", "path": root_str } }
+        }),
+    ];
+    let mut mcp_in = Vec::new();
+    for r in &mcp_reqs {
+        mcp_in.extend_from_slice(serde_json::to_string(r).unwrap().as_bytes());
+        mcp_in.push(b'\n');
+    }
+    let mut mcp_out = Vec::new();
+    serve_mcp(&store_handle, std::io::Cursor::new(mcp_in), &mut mcp_out).expect("serve_mcp");
+    let resps: Vec<serde_json::Value> = String::from_utf8(mcp_out)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(resps.len(), 3);
+
+    let dopost_txt = resps[0]["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        dopost_txt.contains("effects=DB_IO,HTTP_OUT"),
+        "expected effects=DB_IO,HTTP_OUT in:\n{dopost_txt}"
+    );
+    assert!(
+        dopost_txt.contains("mutates=this.lastOrderId"),
+        "expected mutates=this.lastOrderId in:\n{dopost_txt}"
+    );
+    assert!(
+        dopost_txt.contains("fan_out="),
+        "expected fan_out in:\n{dopost_txt}"
+    );
+    assert!(!dopost_txt.contains("transforms="));
+
+    let mapper_txt = resps[1]["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(mapper_txt.contains("transforms=OrderRequest->OrderEntity"));
+    assert!(mapper_txt.contains("fan_in=1"));
+    assert!(!mapper_txt.contains("effects="));
+    assert!(!mapper_txt.contains("mutates="));
+
+    let pure_txt = resps[2]["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(pure_txt.contains("fan_in=1"));
+    assert!(!pure_txt.contains("effects="));
+    assert!(!pure_txt.contains("mutates="));
+    assert!(!pure_txt.contains("transforms="));
+    assert!(!pure_txt.contains("fan_out="));
+
+    // 5. Verify /api/graph auth, FTS fallback, direction=in, and bad direction 400
+    let token = generate_session_token();
+    let unauth = handle_http_request(
+        &store_handle,
+        &token,
+        &HttpRequest::new("GET", "/api/graph?symbol=doPost"),
+    );
+    assert_eq!(unauth.status, 401);
+
+    let bad_dir = handle_http_request(
+        &store_handle,
+        &token,
+        &HttpRequest::new(
+            "GET",
+            &format!(
+                "/api/graph?repo={}&symbol=doPost&direction=sideways",
+                report.repo.repo_hash
+            ),
+        )
+        .with_header("X-Faggio-Token", &token),
+    );
+    assert_eq!(bad_dir.status, 400);
+
+    let dir_in = handle_http_request(
+        &store_handle,
+        &token,
+        &HttpRequest::new(
+            "GET",
+            &format!(
+                "/api/graph?repo={}&symbol=OrderDao+save&direction=in&hops=1",
+                report.repo.repo_hash
+            ),
+        )
+        .with_header("X-Faggio-Token", &token),
+    );
+    assert_eq!(dir_in.status, 200);
+    let dir_in_json: serde_json::Value = serde_json::from_slice(&dir_in.body).unwrap();
+    assert_eq!(dir_in_json["root_id"], "com.acme.service.OrderDao.save");
+    assert!(dir_in_json["links"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|l| l["source"] == "com.acme.web.CheckoutServlet.doPost"));
+}
+
+#[test]
+fn v12_git_diff_incremental_post_index_updates_mutates_param_and_fan_counts() {
+    let cache_dir = TempDir::new().expect("cache dir");
+    let repo_dir = TempDir::new().expect("repo dir");
+    let root = repo_dir.path();
+    fs::create_dir_all(root.join("src/com/acme")).expect("src dir");
+
+    fs::write(
+        root.join("src/com/acme/Helper.java"),
+        "package com.acme;\npublic class Helper {\n    public void mutate(Order o) { }\n}\n",
+    )
+    .expect("write Helper.java");
+    fs::write(
+        root.join("src/com/acme/Caller.java"),
+        "package com.acme;\npublic class Caller {\n    public void run(Helper h, Order o) {\n        h.mutate(o);\n    }\n}\n",
+    )
+    .expect("write Caller.java");
+    init_git_repo_and_commit(root, "initial");
+
+    let store_handle = CacheStore::with_base_dir(cache_dir.path());
+    let first = index_repository(&store_handle, root, &[], false).expect("initial index");
+    let conn = store::open_db(&first.repo.db_path).expect("open db");
+
+    let initial_flow: String = conn
+        .query_row(
+            "SELECT flow_kind FROM edges
+             WHERE source_fqn = 'com.acme.Caller.run' AND target_fqn = 'com.acme.Helper.mutate'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(initial_flow, "CALLS");
+
+    // Edit Helper.java in a new commit so it now mutates arg0 -> git_diff must promote Caller -> Helper to MUTATES_PARAM
+    fs::write(
+        root.join("src/com/acme/Helper.java"),
+        "package com.acme;\npublic class Helper {\n    public void mutate(Order o) {\n        o.setDone(true);\n    }\n}\n",
+    )
+    .expect("update Helper.java");
+    run_git_cmd(root, &["add", "."]);
+    run_git_cmd(root, &["commit", "-m", "helper mutates arg0"]);
+
+    let inc = index_repository(&store_handle, root, &[], false).expect("git_diff index");
+    assert_eq!(inc.mode, "git_diff");
+    let promoted_flow: String = conn
+        .query_row(
+            "SELECT flow_kind FROM edges
+             WHERE source_fqn = 'com.acme.Caller.run' AND target_fqn = 'com.acme.Helper.mutate'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(promoted_flow, "MUTATES_PARAM");
+
+    let (fan_in, fan_out): (i64, i64) = conn
+        .query_row(
+            "SELECT fan_in, fan_out FROM symbols WHERE fqn = 'com.acme.Helper.mutate'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(fan_in, 1);
+    assert_eq!(fan_out, 1);
+}

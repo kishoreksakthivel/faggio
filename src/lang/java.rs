@@ -1,5 +1,5 @@
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use tree_sitter::{Node, Parser, Tree, TreeCursor};
 
@@ -7,6 +7,7 @@ use crate::error::FaggioError;
 use crate::lang::{
     ExtractedGraph, LanguageSupport, RawEdge, RawSymbol, SkeletonResult, SkeletonSymbolSpan,
 };
+use crate::mad_sinks::classify_sink;
 
 const BODY_PLACEHOLDER: &[u8] = b"{ ... }";
 const FIELD_VALUE_MAX_CHARS: usize = 120;
@@ -103,7 +104,7 @@ impl LanguageSupport for JavaSupport {
 
         let ctx = FileContext::from_root(root, src);
         let mut symbols = Vec::new();
-        let mut edges_map: HashMap<(String, String, String), i32> = HashMap::new();
+        let mut edges_map: EdgeMap = HashMap::new();
 
         let mut cursor = root.walk();
         for child in root.children(&mut cursor) {
@@ -114,11 +115,17 @@ impl LanguageSupport for JavaSupport {
 
         let mut edges: Vec<RawEdge> = edges_map
             .into_iter()
-            .map(|((source_fqn, target_ref, edge_type), confidence)| RawEdge {
-                source_fqn,
-                target_ref,
-                edge_type,
-                confidence,
+            .map(|((source_fqn, target_ref, edge_type), val)| {
+                let mut tokens: Vec<String> = val.flow_meta_tokens.into_iter().collect();
+                tokens.sort_by(|a, b| compare_arg_slots(a, b));
+                RawEdge {
+                    source_fqn,
+                    target_ref,
+                    edge_type,
+                    flow_kind: val.flow_kind,
+                    flow_meta: tokens.join(","),
+                    confidence: val.confidence,
+                }
             })
             .collect();
         edges.sort_by(|a, b| {
@@ -252,13 +259,31 @@ fn collect_declared_types(
     }
 }
 
+struct EdgeValue {
+    confidence: i32,
+    flow_kind: String,
+    flow_meta_tokens: BTreeSet<String>,
+}
+
+type EdgeMap = HashMap<(String, String, String), EdgeValue>;
+
+fn compare_arg_slots(a: &str, b: &str) -> std::cmp::Ordering {
+    match (
+        a.strip_prefix("arg").and_then(|s| s.parse::<usize>().ok()),
+        b.strip_prefix("arg").and_then(|s| s.parse::<usize>().ok()),
+    ) {
+        (Some(na), Some(nb)) => na.cmp(&nb),
+        _ => a.cmp(b),
+    }
+}
+
 fn extract_type_decl(
     node: Node<'_>,
     src: &[u8],
     ctx: &FileContext,
     outer_fqn: Option<&str>,
     symbols: &mut Vec<RawSymbol>,
-    edges: &mut HashMap<(String, String, String), i32>,
+    edges: &mut EdgeMap,
 ) {
     let Some(kind_str) = type_kind_label(node.kind()) else {
         return;
@@ -320,11 +345,13 @@ fn extract_type_decl(
 
     // Collect record component parameter types if this is a record_declaration
     let mut member_fields: HashMap<String, String> = HashMap::new();
+    let mut declared_fields: HashSet<String> = HashSet::new();
     let mut record_params: Vec<(String, String)> = Vec::new();
     if node.kind() == "record_declaration" {
         if let Some(params_node) = node.child_by_field_name("parameters") {
             collect_parameter_types(params_node, src, ctx, &mut record_params);
             for (pname, ptype) in &record_params {
+                declared_fields.insert(pname.clone());
                 member_fields.insert(pname.clone(), ptype.clone());
             }
         }
@@ -360,6 +387,7 @@ fn extract_type_decl(
                                 sig,
                                 member,
                             ));
+                            declared_fields.insert(field_name.clone());
                             if let Some(ref resolved_type) = field_type {
                                 member_fields.insert(field_name, resolved_type.clone());
                                 record_edge(
@@ -401,6 +429,7 @@ fn extract_type_decl(
                 };
                 let sig = extract_signature(src, member, &["block", "constructor_body"]);
 
+                let sym_idx = symbols.len();
                 symbols.push(make_symbol(
                     member_fqn.clone(),
                     short_name,
@@ -410,13 +439,35 @@ fn extract_type_decl(
                 ));
 
                 let mut var_types = member_fields.clone();
+                let mut param_slots: HashMap<String, (usize, String)> = HashMap::new();
                 if let Some(params_node) = member.child_by_field_name("parameters") {
-                    let mut method_params = Vec::new();
-                    collect_parameter_types(params_node, src, ctx, &mut method_params);
-                    for (pname, ptype) in method_params {
-                        var_types.insert(pname, ptype);
+                    let slots = collect_param_slots(params_node, src, ctx);
+                    for (idx, (pname, resolved_type, declared_type)) in slots.into_iter().enumerate() {
+                        if let Some(rt) = resolved_type {
+                            var_types.insert(pname.clone(), rt);
+                        }
+                        param_slots.insert(pname, (idx, declared_type));
+                    }
+                } else if member.kind() == "compact_constructor_declaration" {
+                    for (idx, (pname, resolved_type)) in record_params.iter().enumerate() {
+                        var_types.insert(pname.clone(), resolved_type.clone());
+                        let declared = resolved_type
+                            .rsplit('.')
+                            .next()
+                            .unwrap_or(resolved_type)
+                            .to_string();
+                        param_slots.insert(pname.clone(), (idx, declared));
                     }
                 }
+
+                let return_type = if member.kind() == "method_declaration" {
+                    member
+                        .child_by_field_name("type")
+                        .and_then(|t| extract_declared_type_text(t, src))
+                        .filter(|rt| rt != "void")
+                } else {
+                    None
+                };
 
                 if let Some(body) = member
                     .child_by_field_name("body")
@@ -428,9 +479,15 @@ fn extract_type_decl(
                         enclosing_type_fqn: &type_fqn,
                         superclass_fqn: superclass_fqn.as_deref(),
                         enclosing_methods: &enclosing_methods,
+                        declared_fields: &declared_fields,
                         member_fqn: &member_fqn,
                     };
-                    scan_calls_in_body(body, &call_ctx, &mut var_types, edges);
+                    let mut state = MethodScanState::new(var_types, param_slots);
+                    scan_calls_in_body(body, &call_ctx, &mut state, edges);
+                    let (effects, mutates, transforms) = state.into_behavioral_fields(return_type.as_deref());
+                    symbols[sym_idx].effects = effects;
+                    symbols[sym_idx].mutates = mutates;
+                    symbols[sym_idx].transforms = transforms;
                 }
             }
             kind if is_type_declaration(kind) => {
@@ -447,119 +504,641 @@ struct CallScanContext<'a> {
     enclosing_type_fqn: &'a str,
     superclass_fqn: Option<&'a str>,
     enclosing_methods: &'a HashSet<String>,
+    declared_fields: &'a HashSet<String>,
     member_fqn: &'a str,
+}
+
+struct ScopeFrame {
+    declared_locals: HashSet<String>,
+    prev_var_types: HashMap<String, Option<String>>,
+    prev_lineage: HashMap<String, Option<BTreeSet<usize>>>,
+}
+
+impl ScopeFrame {
+    fn new() -> Self {
+        Self {
+            declared_locals: HashSet::new(),
+            prev_var_types: HashMap::new(),
+            prev_lineage: HashMap::new(),
+        }
+    }
+}
+
+struct MethodScanState {
+    var_types: HashMap<String, String>,
+    param_slots: HashMap<String, (usize, String)>,
+    local_scopes: Vec<ScopeFrame>,
+    local_param_lineage: HashMap<String, BTreeSet<usize>>,
+    effects: BTreeSet<&'static str>,
+    mutates: BTreeSet<String>,
+    return_param_slots: BTreeSet<usize>,
+}
+
+impl MethodScanState {
+    fn new(
+        var_types: HashMap<String, String>,
+        param_slots: HashMap<String, (usize, String)>,
+    ) -> Self {
+        Self {
+            var_types,
+            param_slots,
+            local_scopes: vec![ScopeFrame::new()],
+            local_param_lineage: HashMap::new(),
+            effects: BTreeSet::new(),
+            mutates: BTreeSet::new(),
+            return_param_slots: BTreeSet::new(),
+        }
+    }
+
+    fn push_scope(&mut self) {
+        self.local_scopes.push(ScopeFrame::new());
+    }
+
+    fn pop_scope(&mut self) {
+        if let Some(frame) = self.local_scopes.pop() {
+            for (name, prev) in frame.prev_var_types {
+                match prev {
+                    Some(v) => {
+                        self.var_types.insert(name, v);
+                    }
+                    None => {
+                        self.var_types.remove(&name);
+                    }
+                }
+            }
+            for (name, prev) in frame.prev_lineage {
+                match prev {
+                    Some(v) => {
+                        self.local_param_lineage.insert(name, v);
+                    }
+                    None => {
+                        self.local_param_lineage.remove(&name);
+                    }
+                }
+            }
+        }
+    }
+
+    fn declare_local(
+        &mut self,
+        name: String,
+        resolved_type: Option<String>,
+        lineage: Option<BTreeSet<usize>>,
+    ) {
+        if let Some(frame) = self.local_scopes.last_mut() {
+            frame.declared_locals.insert(name.clone());
+            if !frame.prev_var_types.contains_key(&name) {
+                frame
+                    .prev_var_types
+                    .insert(name.clone(), self.var_types.get(&name).cloned());
+            }
+            if !frame.prev_lineage.contains_key(&name) {
+                frame
+                    .prev_lineage
+                    .insert(name.clone(), self.local_param_lineage.get(&name).cloned());
+            }
+        }
+        if let Some(ty) = resolved_type {
+            self.var_types.insert(name.clone(), ty);
+        }
+        if let Some(slots) = lineage {
+            if !slots.is_empty() {
+                self.local_param_lineage.insert(name, slots);
+            }
+        }
+    }
+
+    fn is_local_var(&self, ident: &str) -> bool {
+        self.local_scopes
+            .iter()
+            .any(|f| f.declared_locals.contains(ident))
+    }
+
+    fn is_unqualified_class_field(&self, ident: &str, ctx: &CallScanContext<'_>) -> bool {
+        !self.param_slots.contains_key(ident)
+            && !self.is_local_var(ident)
+            && ctx.declared_fields.contains(ident)
+    }
+
+    fn into_behavioral_fields(self, return_type: Option<&str>) -> (String, String, String) {
+        let effects = self.effects.into_iter().collect::<Vec<_>>().join(",");
+        let mutates = self.mutates.into_iter().collect::<Vec<_>>().join(",");
+        let transforms = if let Some(ret_ty) = return_type {
+            let mut slot_types: HashMap<usize, &str> = HashMap::new();
+            for (idx, pty) in self.param_slots.values() {
+                slot_types.entry(*idx).or_insert(pty.as_str());
+            }
+            let mut pairs = Vec::new();
+            let mut seen = HashSet::new();
+            for slot_idx in self.return_param_slots {
+                if let Some(&pty) = slot_types.get(&slot_idx) {
+                    let entry = format!("{pty}->{ret_ty}");
+                    if seen.insert(entry.clone()) {
+                        pairs.push(entry);
+                    }
+                }
+            }
+            pairs.join(",")
+        } else {
+            String::new()
+        };
+        (effects, mutates, transforms)
+    }
+}
+
+fn is_scoped_container(kind: &str) -> bool {
+    matches!(
+        kind,
+        "block"
+            | "enhanced_for_statement"
+            | "for_statement"
+            | "catch_clause"
+            | "try_with_resources_statement"
+            | "lambda_expression"
+    )
 }
 
 fn scan_calls_in_body(
     node: Node<'_>,
     ctx: &CallScanContext<'_>,
-    var_types: &mut HashMap<String, String>,
-    edges: &mut HashMap<(String, String, String), i32>,
+    state: &mut MethodScanState,
+    edges: &mut EdgeMap,
 ) {
+    // Do not cross into nested local/anonymous class declarations as part of this method's body
+    if is_type_declaration(node.kind()) {
+        return;
+    }
+
+    let pushed_scope = is_scoped_container(node.kind());
+    if pushed_scope {
+        state.push_scope();
+    }
+
     match node.kind() {
         "local_variable_declaration" => {
-            if let Some(type_node) = node.child_by_field_name("type") {
-                if let Some(raw_type) = extract_type_name(type_node, ctx.src) {
-                    let resolved = ctx.file_ctx.resolve_type(&raw_type);
-                    let mut cursor = node.walk();
-                    for child in node.children(&mut cursor) {
-                        if child.kind() == "variable_declarator" {
-                            if let Some(name_node) = child.child_by_field_name("name") {
-                                var_types.insert(
-                                    node_text(ctx.src, name_node).to_string(),
-                                    resolved.clone(),
-                                );
+            let explicit_type = node
+                .child_by_field_name("type")
+                .and_then(|t| extract_type_name(t, ctx.src))
+                .map(|raw| ctx.file_ctx.resolve_type(&raw));
+            let is_var = node
+                .child_by_field_name("type")
+                .is_some_and(|t| node_text(ctx.src, t).trim() == "var");
+
+            let mut cursor = node.walk();
+            for child in node.children(&mut cursor) {
+                if child.kind() == "variable_declarator" {
+                    if let Some(name_node) = child.child_by_field_name("name") {
+                        let var_name = node_text(ctx.src, name_node).to_string();
+                        let val_node = child.child_by_field_name("value");
+                        let resolved = explicit_type.clone().or_else(|| {
+                            if is_var {
+                                val_node.and_then(|v| infer_expr_type(v, ctx, state))
+                            } else {
+                                None
                             }
-                        }
+                        });
+                        let lineage = val_node.map(|v| collect_param_lineage_in_expr(v, ctx, state));
+                        state.declare_local(var_name, resolved, lineage);
                     }
                 }
             }
         }
+        "resource" => {
+            if let Some(name_node) = node.child_by_field_name("name") {
+                let var_name = node_text(ctx.src, name_node).to_string();
+                let type_node = node.child_by_field_name("type");
+                let explicit_type = type_node
+                    .and_then(|t| extract_type_name(t, ctx.src))
+                    .map(|raw| ctx.file_ctx.resolve_type(&raw));
+                let is_var = type_node.is_some_and(|t| node_text(ctx.src, t).trim() == "var");
+                let val_node = node.child_by_field_name("value");
+                let resolved = explicit_type.or_else(|| {
+                    if is_var {
+                        val_node.and_then(|v| infer_expr_type(v, ctx, state))
+                    } else {
+                        None
+                    }
+                });
+                let lineage = val_node.map(|v| collect_param_lineage_in_expr(v, ctx, state));
+                state.declare_local(var_name, resolved, lineage);
+            }
+        }
         "enhanced_for_statement" => {
-            if let (Some(type_node), Some(name_node)) = (
-                node.child_by_field_name("type"),
-                node.child_by_field_name("name"),
-            ) {
-                if let Some(raw_type) = extract_type_name(type_node, ctx.src) {
-                    var_types.insert(
-                        node_text(ctx.src, name_node).to_string(),
-                        ctx.file_ctx.resolve_type(&raw_type),
-                    );
-                }
+            if let Some(name_node) = node.child_by_field_name("name") {
+                let resolved = node
+                    .child_by_field_name("type")
+                    .and_then(|t| extract_type_name(t, ctx.src))
+                    .map(|raw| ctx.file_ctx.resolve_type(&raw));
+                state.declare_local(node_text(ctx.src, name_node).to_string(), resolved, None);
             }
         }
         "catch_formal_parameter" => {
             if let Some(name_node) = node.child_by_field_name("name") {
-                if let Some(catch_type) = find_first_child_of_kinds(node, &["catch_type"]) {
-                    if let Some(raw_type) = extract_first_type_in_subtree(catch_type, ctx.src) {
-                        var_types.insert(
-                            node_text(ctx.src, name_node).to_string(),
-                            ctx.file_ctx.resolve_type(&raw_type),
+                let resolved = find_first_child_of_kinds(node, &["catch_type"])
+                    .and_then(|ct| extract_first_type_in_subtree(ct, ctx.src))
+                    .map(|raw| ctx.file_ctx.resolve_type(&raw));
+                state.declare_local(node_text(ctx.src, name_node).to_string(), resolved, None);
+            }
+        }
+        "lambda_expression" => {
+            if let Some(params_node) = node.child_by_field_name("parameters") {
+                match params_node.kind() {
+                    "identifier" => {
+                        state.declare_local(
+                            node_text(ctx.src, params_node).to_string(),
+                            None,
+                            None,
                         );
                     }
+                    "inferred_parameters" => {
+                        let mut pcur = params_node.walk();
+                        for child in params_node.children(&mut pcur) {
+                            if child.kind() == "identifier" {
+                                state.declare_local(
+                                    node_text(ctx.src, child).to_string(),
+                                    None,
+                                    None,
+                                );
+                            }
+                        }
+                    }
+                    "formal_parameters" => {
+                        for (pname, resolved, _) in
+                            collect_param_slots(params_node, ctx.src, ctx.file_ctx)
+                        {
+                            state.declare_local(pname, resolved, None);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        "assignment_expression" => {
+            if let Some(left) = node.child_by_field_name("left") {
+                match left.kind() {
+                    "field_access" => {
+                        if let (Some(obj), Some(field)) = (
+                            left.child_by_field_name("object"),
+                            left.child_by_field_name("field"),
+                        ) {
+                            if obj.kind() == "this" {
+                                let field_name = node_text(ctx.src, field);
+                                record_field_write(field_name, ctx, state, edges);
+                            } else if obj.kind() == "identifier" {
+                                let ident = node_text(ctx.src, obj);
+                                if let Some(&(slot_idx, _)) = state.param_slots.get(ident) {
+                                    state.mutates.insert(format!("arg{slot_idx}"));
+                                }
+                            }
+                        }
+                    }
+                    "identifier" => {
+                        let ident = node_text(ctx.src, left);
+                        if state.is_unqualified_class_field(ident, ctx) {
+                            record_field_write(ident, ctx, state, edges);
+                        } else if state.is_local_var(ident) {
+                            if let Some(right) = node.child_by_field_name("right") {
+                                let slots = collect_param_lineage_in_expr(right, ctx, state);
+                                if !slots.is_empty() {
+                                    state
+                                        .local_param_lineage
+                                        .entry(ident.to_string())
+                                        .or_default()
+                                        .extend(slots);
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        "update_expression" => {
+            if let Some(target) = find_first_child_of_kinds(node, &["field_access", "identifier"]) {
+                match target.kind() {
+                    "field_access" => {
+                        if let (Some(obj), Some(field)) = (
+                            target.child_by_field_name("object"),
+                            target.child_by_field_name("field"),
+                        ) {
+                            if obj.kind() == "this" {
+                                let field_name = node_text(ctx.src, field);
+                                record_field_write(field_name, ctx, state, edges);
+                            }
+                        }
+                    }
+                    "identifier" => {
+                        let ident = node_text(ctx.src, target);
+                        if state.is_unqualified_class_field(ident, ctx) {
+                            record_field_write(ident, ctx, state, edges);
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
         "method_invocation" => {
             if let Some(name_node) = node.child_by_field_name("name") {
                 let method_name = node_text(ctx.src, name_node);
-                let (target_ref, confidence) = resolve_call_target(
-                    node.child_by_field_name("object"),
-                    method_name,
-                    ctx,
-                    var_types,
-                );
+                let object_node = node.child_by_field_name("object");
+                let (target_ref, confidence, receiver_type) =
+                    resolve_call_target_and_receiver(object_node, method_name, ctx, state);
+
+                if let Some(ref recv_ty) = receiver_type {
+                    if let Some(effect) = classify_sink(recv_ty, method_name) {
+                        state.effects.insert(effect);
+                    }
+                }
+
+                if is_mutating_method_name(method_name) {
+                    if let Some(obj) = object_node {
+                        match obj.kind() {
+                            "identifier" => {
+                                let ident = node_text(ctx.src, obj);
+                                if let Some(&(slot_idx, _)) = state.param_slots.get(ident) {
+                                    state.mutates.insert(format!("arg{slot_idx}"));
+                                } else if state.is_unqualified_class_field(ident, ctx) {
+                                    state.mutates.insert(format!("this.{ident}"));
+                                } else if state.is_local_var(ident) {
+                                    if let Some(args_node) = node.child_by_field_name("arguments") {
+                                        let arg_slots =
+                                            collect_param_lineage_in_expr(args_node, ctx, state);
+                                        if !arg_slots.is_empty() {
+                                            state
+                                                .local_param_lineage
+                                                .entry(ident.to_string())
+                                                .or_default()
+                                                .extend(arg_slots);
+                                        }
+                                    }
+                                }
+                            }
+                            "field_access" => {
+                                if let (Some(base), Some(field)) = (
+                                    obj.child_by_field_name("object"),
+                                    obj.child_by_field_name("field"),
+                                ) {
+                                    if base.kind() == "this" {
+                                        let field_name = node_text(ctx.src, field);
+                                        state.mutates.insert(format!("this.{field_name}"));
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+
+                let arg_flow_tokens = node
+                    .child_by_field_name("arguments")
+                    .map(|args| collect_call_arg_param_slots(args, ctx.src, &state.param_slots))
+                    .unwrap_or_default();
+
                 if !(confidence < 100 && is_java_object_method(method_name)) {
-                    record_edge(edges, ctx.member_fqn, &target_ref, "CALLS", confidence);
+                    record_edge_with_flow(
+                        edges,
+                        ctx.member_fqn,
+                        &target_ref,
+                        "CALLS",
+                        "CALLS",
+                        &arg_flow_tokens,
+                        confidence,
+                    );
+                }
+            }
+        }
+        "return_statement" => {
+            if let Some(ret_expr) = find_return_expr(node) {
+                let mut idents = HashSet::new();
+                collect_expr_identifiers(ret_expr, ctx.src, &mut idents);
+                for ident in idents {
+                    if let Some(&(slot_idx, _)) = state.param_slots.get(&ident) {
+                        state.return_param_slots.insert(slot_idx);
+                    } else if let Some(slots) = state.local_param_lineage.get(&ident) {
+                        state.return_param_slots.extend(slots.iter().copied());
+                    }
                 }
             }
         }
         _ => {}
     }
 
-    // Do not cross into nested local/anonymous class declarations as part of this method's body variables
-    if is_type_declaration(node.kind()) {
-        return;
-    }
-
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        scan_calls_in_body(child, ctx, var_types, edges);
+        scan_calls_in_body(child, ctx, state, edges);
+    }
+
+    if pushed_scope {
+        state.pop_scope();
     }
 }
 
-fn resolve_call_target(
+fn record_field_write(
+    field_name: &str,
+    ctx: &CallScanContext<'_>,
+    state: &mut MethodScanState,
+    edges: &mut EdgeMap,
+) {
+    if field_name.is_empty() {
+        return;
+    }
+    state.mutates.insert(format!("this.{field_name}"));
+    let field_fqn = format!("{}.{field_name}", ctx.enclosing_type_fqn);
+    record_edge(edges, ctx.member_fqn, &field_fqn, "WRITES_FIELD", 100);
+}
+
+fn is_mutating_method_name(name: &str) -> bool {
+    name.starts_with("set")
+        || matches!(
+            name,
+            "put" | "add" | "append" | "putAll" | "remove" | "clear"
+        )
+}
+
+fn collect_call_arg_param_slots(
+    args_node: Node<'_>,
+    src: &[u8],
+    param_slots: &HashMap<String, (usize, String)>,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cursor = args_node.walk();
+    for (arg_idx, arg) in args_node.named_children(&mut cursor).enumerate() {
+        let unwrapped = unwrap_expr(arg);
+        if unwrapped.kind() == "identifier" {
+            let ident = node_text(src, unwrapped);
+            if param_slots.contains_key(ident) {
+                out.push(format!("arg{arg_idx}"));
+            }
+        }
+    }
+    out
+}
+
+fn unwrap_expr(mut node: Node<'_>) -> Node<'_> {
+    loop {
+        match node.kind() {
+            "parenthesized_expression" => {
+                let inner = {
+                    let mut cur = node.walk();
+                    let found = node.named_children(&mut cur).next();
+                    found
+                };
+                if let Some(inner) = inner {
+                    node = inner;
+                } else {
+                    break;
+                }
+            }
+            "cast_expression" => {
+                if let Some(inner) = node.child_by_field_name("value") {
+                    node = inner;
+                } else {
+                    break;
+                }
+            }
+            _ => break,
+        }
+    }
+    node
+}
+
+fn find_return_expr(return_node: Node<'_>) -> Option<Node<'_>> {
+    let mut cursor = return_node.walk();
+    let found = return_node.named_children(&mut cursor).next();
+    found
+}
+
+fn collect_param_lineage_in_expr(
+    expr: Node<'_>,
+    ctx: &CallScanContext<'_>,
+    state: &MethodScanState,
+) -> BTreeSet<usize> {
+    let mut idents = HashSet::new();
+    collect_expr_identifiers(expr, ctx.src, &mut idents);
+    let mut slots = BTreeSet::new();
+    for ident in idents {
+        if let Some(&(slot_idx, _)) = state.param_slots.get(&ident) {
+            slots.insert(slot_idx);
+        }
+    }
+    slots
+}
+
+fn collect_expr_identifiers(node: Node<'_>, src: &[u8], out: &mut HashSet<String>) {
+    match node.kind() {
+        "identifier" => {
+            out.insert(node_text(src, node).to_string());
+        }
+        "field_access" => {
+            if let Some(obj) = node.child_by_field_name("object") {
+                if obj.kind() != "this" {
+                    collect_expr_identifiers(obj, src, out);
+                }
+            }
+        }
+        "method_invocation" => {
+            if let Some(obj) = node.child_by_field_name("object") {
+                collect_expr_identifiers(obj, src, out);
+            }
+            if let Some(args) = node.child_by_field_name("arguments") {
+                collect_expr_identifiers(args, src, out);
+            }
+        }
+        "type_identifier" | "scoped_type_identifier" | "type_arguments" => {}
+        _ => {
+            let mut cursor = node.walk();
+            for child in node.children(&mut cursor) {
+                if node.kind() == "object_creation_expression"
+                    && matches!(child.kind(), "type_identifier" | "scoped_type_identifier" | "generic_type")
+                {
+                    continue;
+                }
+                collect_expr_identifiers(child, src, out);
+            }
+        }
+    }
+}
+
+fn infer_expr_type(
+    expr: Node<'_>,
+    ctx: &CallScanContext<'_>,
+    state: &MethodScanState,
+) -> Option<String> {
+    let unwrapped = unwrap_expr(expr);
+    match unwrapped.kind() {
+        "object_creation_expression" => unwrapped
+            .child_by_field_name("type")
+            .and_then(|t| extract_type_name(t, ctx.src))
+            .map(|raw| ctx.file_ctx.resolve_type(&raw)),
+        "identifier" => state.var_types.get(node_text(ctx.src, unwrapped)).cloned(),
+        "method_invocation" => {
+            let method_name = unwrapped
+                .child_by_field_name("name")
+                .map(|n| node_text(ctx.src, n))?;
+            if let Some(obj) = unwrapped.child_by_field_name("object") {
+                if obj.kind() == "identifier" {
+                    let ident = node_text(ctx.src, obj);
+                    if ident.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+                        && matches!(method_name, "newHttpClient" | "create")
+                    {
+                        return Some(ctx.file_ctx.resolve_type(ident));
+                    }
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn resolve_call_target_and_receiver(
     object_node: Option<Node<'_>>,
     method_name: &str,
     ctx: &CallScanContext<'_>,
-    var_types: &HashMap<String, String>,
-) -> (String, i32) {
+    state: &MethodScanState,
+) -> (String, i32, Option<String>) {
     let Some(obj) = object_node else {
         if ctx.enclosing_methods.contains(method_name) {
-            return (format!("{}.{method_name}", ctx.enclosing_type_fqn), 100);
+            return (
+                format!("{}.{method_name}", ctx.enclosing_type_fqn),
+                100,
+                Some(ctx.enclosing_type_fqn.to_string()),
+            );
         }
-        return (method_name.to_string(), 70);
+        return (method_name.to_string(), 70, None);
     };
 
     match obj.kind() {
-        "this" => (format!("{}.{method_name}", ctx.enclosing_type_fqn), 100),
+        "this" => (
+            format!("{}.{method_name}", ctx.enclosing_type_fqn),
+            100,
+            Some(ctx.enclosing_type_fqn.to_string()),
+        ),
         "super" => {
             if let Some(super_fqn) = ctx.superclass_fqn {
-                (format!("{super_fqn}.{method_name}"), 100)
+                (
+                    format!("{super_fqn}.{method_name}"),
+                    100,
+                    Some(super_fqn.to_string()),
+                )
             } else {
-                (method_name.to_string(), 70)
+                (method_name.to_string(), 70, None)
             }
         }
         "identifier" => {
             let ident = node_text(ctx.src, obj);
-            if let Some(var_type) = var_types.get(ident) {
-                return (format!("{var_type}.{method_name}"), 100);
+            if let Some(var_type) = state.var_types.get(ident) {
+                return (
+                    format!("{var_type}.{method_name}"),
+                    100,
+                    Some(var_type.clone()),
+                );
             }
             if ident.chars().next().is_some_and(|c| c.is_ascii_uppercase()) {
                 let resolved = ctx.file_ctx.resolve_type(ident);
-                return (format!("{resolved}.{method_name}"), 100);
+                return (format!("{resolved}.{method_name}"), 100, Some(resolved));
             }
-            (method_name.to_string(), 70)
+            (method_name.to_string(), 70, None)
         }
         "field_access" => {
             if let (Some(base), Some(field)) = (
@@ -568,15 +1147,52 @@ fn resolve_call_target(
             ) {
                 if base.kind() == "this" {
                     let field_name = node_text(ctx.src, field);
-                    if let Some(field_type) = var_types.get(field_name) {
-                        return (format!("{field_type}.{method_name}"), 100);
+                    if let Some(field_type) = state.var_types.get(field_name) {
+                        return (
+                            format!("{field_type}.{method_name}"),
+                            100,
+                            Some(field_type.clone()),
+                        );
+                    }
+                } else {
+                    let full = node_text(ctx.src, obj).trim();
+                    if is_qualified_type_expr(full) {
+                        return (
+                            format!("{full}.{method_name}"),
+                            100,
+                            Some(full.to_string()),
+                        );
                     }
                 }
             }
-            (method_name.to_string(), 70)
+            (method_name.to_string(), 70, None)
         }
-        _ => (method_name.to_string(), 70),
+        "object_creation_expression" => {
+            if let Some(created_ty) = obj
+                .child_by_field_name("type")
+                .and_then(|t| extract_type_name(t, ctx.src))
+            {
+                let resolved = ctx.file_ctx.resolve_type(&created_ty);
+                return (format!("{resolved}.{method_name}"), 100, Some(resolved));
+            }
+            (method_name.to_string(), 70, None)
+        }
+        _ => (method_name.to_string(), 70, None),
     }
+}
+
+fn is_qualified_type_expr(text: &str) -> bool {
+    let mut parts = text.split('.');
+    let Some(first) = parts.next() else {
+        return false;
+    };
+    if first.is_empty() || !first.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_') {
+        return false;
+    }
+    let Some(last) = text.rsplit('.').next() else {
+        return false;
+    };
+    !last.is_empty() && last.chars().next().is_some_and(|c| c.is_ascii_uppercase())
 }
 
 fn collect_direct_member_nodes(body: Node<'_>) -> Vec<Node<'_>> {
@@ -595,12 +1211,12 @@ fn collect_direct_member_nodes(body: Node<'_>) -> Vec<Node<'_>> {
     out
 }
 
-fn collect_parameter_types(
+fn collect_param_slots(
     params_node: Node<'_>,
     src: &[u8],
     ctx: &FileContext,
-    out: &mut Vec<(String, String)>,
-) {
+) -> Vec<(String, Option<String>, String)> {
+    let mut out = Vec::new();
     let mut cursor = params_node.walk();
     for child in params_node.children(&mut cursor) {
         match child.kind() {
@@ -609,26 +1225,115 @@ fn collect_parameter_types(
                     child.child_by_field_name("type"),
                     child.child_by_field_name("name"),
                 ) {
-                    if let Some(raw_type) = extract_type_name(type_node, src) {
-                        out.push((
-                            node_text(src, name_node).to_string(),
-                            ctx.resolve_type(&raw_type),
-                        ));
-                    }
+                    let resolved = extract_type_name(type_node, src).map(|r| ctx.resolve_type(&r));
+                    let declared = extract_declared_type_text(type_node, src)
+                        .unwrap_or_else(|| "Object".to_string());
+                    out.push((node_text(src, name_node).to_string(), resolved, declared));
                 }
             }
             "spread_parameter" => {
                 let raw_type = child
                     .children(&mut child.walk())
                     .find_map(|c| extract_type_name(c, src));
+                let declared = child
+                    .children(&mut child.walk())
+                    .find_map(|c| extract_declared_type_text(c, src))
+                    .map(|t| format!("{t}[]"))
+                    .unwrap_or_else(|| "Object[]".to_string());
                 let name_node = find_first_child_of_kinds(child, &["variable_declarator"])
                     .and_then(|vd| vd.child_by_field_name("name"))
                     .or_else(|| find_first_child_of_kinds(child, &["identifier"]));
-                if let (Some(rt), Some(nn)) = (raw_type, name_node) {
-                    out.push((node_text(src, nn).to_string(), ctx.resolve_type(&rt)));
+                if let Some(nn) = name_node {
+                    out.push((
+                        node_text(src, nn).to_string(),
+                        raw_type.map(|rt| ctx.resolve_type(&rt)),
+                        declared,
+                    ));
                 }
             }
             _ => {}
+        }
+    }
+    out
+}
+
+fn extract_declared_type_text(node: Node<'_>, src: &[u8]) -> Option<String> {
+    match node.kind() {
+        "void_type" | "integral_type" | "floating_point_type" | "boolean_type" => {
+            Some(node_text(src, node).trim().to_string())
+        }
+        "type_identifier" | "identifier" => {
+            let text = node_text(src, node).trim();
+            if text.is_empty() || text == "var" {
+                None
+            } else {
+                Some(text.to_string())
+            }
+        }
+        "scoped_type_identifier" | "scoped_identifier" => {
+            let mut parts = Vec::new();
+            collect_scoped_type_parts(node, src, &mut parts);
+            parts.into_iter().last()
+        }
+        "generic_type" => {
+            let mut base_name: Option<String> = None;
+            let mut type_args: Option<String> = None;
+            let mut cursor = node.walk();
+            for child in node.children(&mut cursor) {
+                if child.kind() == "type_arguments" {
+                    let mut args = Vec::new();
+                    let mut acur = child.walk();
+                    for arg_child in child.named_children(&mut acur) {
+                        if let Some(arg_txt) = extract_declared_type_text(arg_child, src) {
+                            args.push(arg_txt);
+                        } else {
+                            let raw = collapse_whitespace(node_text(src, arg_child).trim());
+                            if !raw.is_empty() {
+                                args.push(raw);
+                            }
+                        }
+                    }
+                    if !args.is_empty() {
+                        type_args = Some(format!("<{}>", args.join(",")));
+                    }
+                } else if base_name.is_none() {
+                    base_name = extract_declared_type_text(child, src);
+                }
+            }
+            match (base_name, type_args) {
+                (Some(b), Some(a)) => Some(format!("{b}{a}")),
+                (Some(b), None) => Some(b),
+                _ => None,
+            }
+        }
+        "array_type" => node
+            .child_by_field_name("element")
+            .and_then(|el| extract_declared_type_text(el, src))
+            .map(|el| format!("{el}[]")),
+        "annotated_type" => {
+            let mut cursor = node.walk();
+            for child in node.children(&mut cursor) {
+                if child.kind() != "marker_annotation" && child.kind() != "annotation" {
+                    if let Some(inner) = extract_declared_type_text(child, src) {
+                        return Some(inner);
+                    }
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn collect_parameter_types(
+    params_node: Node<'_>,
+    src: &[u8],
+    ctx: &FileContext,
+    out: &mut Vec<(String, String)>,
+) {
+    for (pname, resolved, _) in collect_param_slots(params_node, src, ctx) {
+        if let Some(rt) = resolved {
+            out.push((pname, rt));
         }
     }
 }
@@ -765,14 +1470,37 @@ fn make_symbol(
         end_byte: node.end_byte(),
         start_line: node.start_position().row + 1,
         end_line: node.end_position().row + 1,
+        effects: String::new(),
+        mutates: String::new(),
+        transforms: String::new(),
     }
 }
 
 fn record_edge(
-    edges: &mut HashMap<(String, String, String), i32>,
+    edges: &mut EdgeMap,
     source_fqn: &str,
     target_ref: &str,
     edge_type: &str,
+    confidence: i32,
+) {
+    record_edge_with_flow(
+        edges,
+        source_fqn,
+        target_ref,
+        edge_type,
+        edge_type,
+        &[],
+        confidence,
+    );
+}
+
+fn record_edge_with_flow(
+    edges: &mut EdgeMap,
+    source_fqn: &str,
+    target_ref: &str,
+    edge_type: &str,
+    flow_kind: &str,
+    flow_meta_tokens: &[String],
     confidence: i32,
 ) {
     if target_ref.is_empty() {
@@ -786,11 +1514,18 @@ fn record_edge(
     edges
         .entry(key)
         .and_modify(|prev| {
-            if confidence > *prev {
-                *prev = confidence;
+            if confidence > prev.confidence {
+                prev.confidence = confidence;
+            }
+            for tok in flow_meta_tokens {
+                prev.flow_meta_tokens.insert(tok.clone());
             }
         })
-        .or_insert(confidence);
+        .or_insert_with(|| EdgeValue {
+            confidence,
+            flow_kind: flow_kind.to_string(),
+            flow_meta_tokens: flow_meta_tokens.iter().cloned().collect(),
+        });
 }
 
 fn is_type_declaration(kind: &str) -> bool {
@@ -1929,5 +2664,169 @@ fn collect_skeleton_edits(
             }
         }
         cursor.goto_parent();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extracts_behavioral_mutations_field_writes_transforms_and_sinks() {
+        let src = r#"package com.acme.billing;
+
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import com.fasterxml.jackson.databind.ObjectMapper;
+
+public class OrderProcessor {
+    private String lastOrderId;
+    private int processedCount;
+    private Connection conn;
+    private HttpClient httpClient;
+
+    public void processOrder(Order order, int attempt) throws Exception {
+        this.lastOrderId = order.getId();
+        processedCount++;
+        order.setStatus("PROCESSED");
+
+        // Local variables must NOT emit WRITES_FIELD or appear in mutates
+        int localTotal = 0;
+        localTotal += attempt;
+        StringBuilder sb = new StringBuilder();
+        sb.append(localTotal);
+
+        // Pass arg0 (order) into helper call -> flow_meta = "arg0"
+        enrichOrder(order);
+
+        // External sinks: DB_IO + HTTP_OUT
+        try (PreparedStatement ps = conn.prepareStatement("UPDATE orders SET status = ?")) {
+            ps.executeUpdate();
+        }
+        httpClient.send(null, null);
+    }
+
+    public void shadowFieldWithLocal(int attempt) {
+        // Local variable shadowing a class field must NOT emit WRITES_FIELD
+        int processedCount = 0;
+        processedCount = 10 + attempt;
+    }
+
+    public void enrichOrder(Order target) {
+        target.setStatus("ENRICHED");
+    }
+
+    public void updateWithOffset(int id, Order target) {
+        target.setStatus("OFFSET");
+    }
+
+    public OrderDto mapDirect(OrderEntity entity) {
+        return new OrderDto(entity.getId());
+    }
+
+    public OrderDto mapOneHop(OrderEntity entity) {
+        OrderDto dto = new OrderDto();
+        dto.setId(entity.getId());
+        return dto;
+    }
+
+    public String writeAudit(String payload, Path outPath) throws Exception {
+        var mapper = new ObjectMapper();
+        String json = mapper.writeValueAsString(payload);
+        Files.writeString(outPath, json);
+        return json;
+    }
+}
+"#;
+
+        let graph = JavaSupport
+            .extract_graph("src/com/acme/billing/OrderProcessor.java", src.as_bytes())
+            .expect("extract_graph");
+
+        let find_sym = |name: &str| {
+            graph
+                .symbols
+                .iter()
+                .find(|s| s.short_name == name)
+                .unwrap_or_else(|| panic!("missing symbol {name}"))
+        };
+
+        let proc_sym = find_sym("processOrder");
+        assert!(
+            proc_sym.mutates.contains("arg0"),
+            "expected arg0 in mutates: {}",
+            proc_sym.mutates
+        );
+        assert!(
+            proc_sym.mutates.contains("this.lastOrderId"),
+            "expected this.lastOrderId in mutates: {}",
+            proc_sym.mutates
+        );
+        assert!(
+            proc_sym.mutates.contains("this.processedCount"),
+            "expected this.processedCount in mutates: {}",
+            proc_sym.mutates
+        );
+        assert!(
+            !proc_sym.mutates.contains("localTotal") && !proc_sym.mutates.contains("sb"),
+            "local variables must not appear in mutates: {}",
+            proc_sym.mutates
+        );
+        assert_eq!(proc_sym.effects, "DB_IO,HTTP_OUT");
+
+        // WRITES_FIELD only for class fields, never for local variables
+        let writes: Vec<&str> = graph
+            .edges
+            .iter()
+            .filter(|e| {
+                e.source_fqn == "com.acme.billing.OrderProcessor.processOrder"
+                    && e.edge_type == "WRITES_FIELD"
+            })
+            .map(|e| e.target_ref.as_str())
+            .collect();
+        assert!(writes.contains(&"com.acme.billing.OrderProcessor.lastOrderId"));
+        assert!(writes.contains(&"com.acme.billing.OrderProcessor.processedCount"));
+        assert_eq!(writes.len(), 2, "unexpected WRITES_FIELD edges: {writes:?}");
+
+        // CALLS edge passing ParamSlot records flow_meta without duplicating the edge
+        let enrich_edges: Vec<&RawEdge> = graph
+            .edges
+            .iter()
+            .filter(|e| {
+                e.source_fqn == "com.acme.billing.OrderProcessor.processOrder"
+                    && e.target_ref == "com.acme.billing.OrderProcessor.enrichOrder"
+            })
+            .collect();
+        assert_eq!(enrich_edges.len(), 1);
+        assert_eq!(enrich_edges[0].edge_type, "CALLS");
+        assert_eq!(enrich_edges[0].flow_kind, "CALLS");
+        assert_eq!(enrich_edges[0].flow_meta, "arg0");
+
+        // Primitive arg0 does not shift arg1
+        let offset_sym = find_sym("updateWithOffset");
+        assert_eq!(offset_sym.mutates, "arg1");
+
+        // Direct and 1-hop transforms
+        let map_direct = find_sym("mapDirect");
+        assert_eq!(map_direct.transforms, "OrderEntity->OrderDto");
+        let map_one_hop = find_sym("mapOneHop");
+        assert_eq!(map_one_hop.transforms, "OrderEntity->OrderDto");
+
+        // FILE_IO + XML_IO sinks and String->String 1-hop transform
+        let audit_sym = find_sym("writeAudit");
+        assert_eq!(audit_sym.effects, "FILE_IO,XML_IO");
+        assert_eq!(audit_sym.transforms, "String->String");
+
+        // Shadowed local variable with same name as class field emits zero WRITES_FIELD edges
+        let shadow_sym = find_sym("shadowFieldWithLocal");
+        assert_eq!(shadow_sym.mutates, "");
+        assert!(!graph.edges.iter().any(|e| {
+            e.source_fqn == "com.acme.billing.OrderProcessor.shadowFieldWithLocal"
+                && e.edge_type == "WRITES_FIELD"
+        }));
     }
 }

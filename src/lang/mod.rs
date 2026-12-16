@@ -87,6 +87,16 @@ pub struct RawSymbol {
     pub end_byte: usize,
     pub start_line: usize,
     pub end_line: usize,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub effects: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub mutates: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub transforms: String,
+}
+
+fn default_flow_kind() -> String {
+    "CALLS".to_string()
 }
 
 /// A directed dependency, call, inheritance, or dispatch edge between symbols.
@@ -95,6 +105,10 @@ pub struct RawEdge {
     pub source_fqn: String,
     pub target_ref: String,
     pub edge_type: String,
+    #[serde(default = "default_flow_kind")]
+    pub flow_kind: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub flow_meta: String,
     pub confidence: i32,
 }
 

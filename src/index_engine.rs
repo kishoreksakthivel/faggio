@@ -160,6 +160,10 @@ pub fn index_repository_with_registry(
                 )?;
             }
 
+            if actual_deleted > 0 || !parsed_records.is_empty() {
+                store::run_post_index_pass(&tx)?;
+            }
+
             if let Some(ref sha) = head_sha {
                 store::set_meta(&tx, "last_indexed_sha", sha)?;
                 store::set_meta(&tx, "indexed_head_sha", sha)?;
@@ -253,6 +257,10 @@ pub fn index_repository_with_registry(
                     &rec.graph.symbols,
                     &rec.graph.edges,
                 )?;
+            }
+
+            if actual_deleted > 0 || !parsed_records.is_empty() {
+                store::run_post_index_pass(&tx)?;
             }
 
             if let Some(ref sha) = head_sha {

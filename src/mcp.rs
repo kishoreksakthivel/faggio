@@ -11,8 +11,8 @@ use crate::lang::LanguageRegistry;
 use crate::path_norm::{canonical_root, strip_windows_verbatim};
 use crate::query::{
     format_callee_line, format_trace_hop_line, read_symbol_with_options,
-    search_symbols_with_options, trace_impact_with_options, TraceDirection, DEFAULT_MIN_CONFIDENCE,
-    DEFAULT_SEARCH_LIMIT, MAX_SEARCH_LIMIT,
+    search_symbols_with_options, trace_impact_with_options, SymbolSlice, TraceDirection,
+    DEFAULT_MIN_CONFIDENCE, DEFAULT_SEARCH_LIMIT, MAX_SEARCH_LIMIT,
 };
 use crate::registry::{CacheStore, RegisteredRepo, RepoEntry};
 use crate::store::{record_event, EventSourceGuard, NewEvent};
@@ -652,6 +652,9 @@ fn exec_symbol(
             "=== {} [{}]{dirty}{trunc} ({}:{}-{}) ===",
             slice.fqn, slice.kind, slice.rel_path, slice.start_line, slice.end_line
         );
+        if let Some(behavior_line) = format_symbol_behavior_line(&slice) {
+            let _ = writeln!(out, "{behavior_line}");
+        }
         out.push_str(&slice.source_text);
         if !slice.source_text.ends_with('\n') {
             out.push('\n');
@@ -670,6 +673,30 @@ fn exec_symbol(
     }
 
     Ok(out.trim_end().to_string())
+}
+
+fn format_symbol_behavior_line(slice: &SymbolSlice) -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+    if !slice.effects.is_empty() {
+        parts.push(format!("effects={}", slice.effects));
+    }
+    if !slice.mutates.is_empty() {
+        parts.push(format!("mutates={}", slice.mutates));
+    }
+    if !slice.transforms.is_empty() {
+        parts.push(format!("transforms={}", slice.transforms));
+    }
+    if slice.fan_in > 0 {
+        parts.push(format!("fan_in={}", slice.fan_in));
+    }
+    if slice.fan_out > 0 {
+        parts.push(format!("fan_out={}", slice.fan_out));
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(" "))
+    }
 }
 
 fn exec_trace(

@@ -22,6 +22,16 @@ pub struct OverlaySymbol {
     pub end_byte: usize,
     pub start_line: usize,
     pub end_line: usize,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub effects: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub mutates: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub transforms: String,
+}
+
+fn default_overlay_flow_kind() -> String {
+    "CALLS".to_string()
 }
 
 /// A directed edge extracted in-memory from an uncommitted or untracked working-tree file.
@@ -31,6 +41,10 @@ pub struct OverlayEdge {
     pub source_rel_path: String,
     pub target_ref: String,
     pub edge_type: String,
+    #[serde(default = "default_overlay_flow_kind")]
+    pub flow_kind: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub flow_meta: String,
     pub confidence: i32,
 }
 
@@ -262,6 +276,9 @@ pub fn build_hot_overlay_with_head(
                     end_byte: s.end_byte,
                     start_line: s.start_line,
                     end_line: s.end_line,
+                    effects: s.effects,
+                    mutates: s.mutates,
+                    transforms: s.transforms,
                 })
                 .collect();
 
@@ -273,6 +290,8 @@ pub fn build_hot_overlay_with_head(
                     source_rel_path: norm_rel.clone(),
                     target_ref: e.target_ref,
                     edge_type: e.edge_type,
+                    flow_kind: e.flow_kind,
+                    flow_meta: e.flow_meta,
                     confidence: e.confidence,
                 })
                 .collect();
