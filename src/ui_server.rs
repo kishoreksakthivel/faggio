@@ -1804,4 +1804,43 @@ public class Chain {
         assert_eq!(json["truncated"], true);
         assert_eq!(json["nodes"].as_array().unwrap().len(), 10);
     }
+
+    #[test]
+    fn ui_serves_embedded_behavioral_graph_explorer_and_swimlane_offline() {
+        let cache_dir = TempDir::new().expect("cache dir");
+        let store_handle = CacheStore::with_base_dir(cache_dir.path());
+        let token = generate_session_token();
+
+        let req = HttpRequest::new("GET", "/");
+        let resp = handle_http_request(&store_handle, &token, &req);
+        assert_eq!(resp.status, 200);
+        let html = resp.body_text().expect("utf8 html");
+
+        for expected in [
+            "modeSwimlaneBtn",
+            "modeBehavioralBtn",
+            "behCanvas",
+            "/api/graph",
+            "idea://open",
+            "Only Behavioral Edges",
+            "Highlight I/O Sinks",
+            "Bubble Effects",
+            "Reset Layout",
+            "Unpin All",
+            "MUTATES_PARAM",
+            "TRANSFORMS_TO",
+            "WRITES_FIELD",
+            "XML_MAPS_TO",
+        ] {
+            assert!(
+                html.contains(expected),
+                "embedded UI HTML missing expected token/feature: {expected}"
+            );
+        }
+
+        // Offline invariant: zero external CDN scripts or stylesheets
+        let lower = html.to_ascii_lowercase();
+        assert!(!lower.contains("<script src=\"http"));
+        assert!(!lower.contains("<link rel=\"stylesheet\" href=\"http"));
+    }
 }

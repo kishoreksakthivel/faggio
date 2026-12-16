@@ -3,19 +3,25 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>faggio // AST Graph & Telemetry</title>
+<title>faggio // AST & Behavioral Graph Explorer</title>
 <script>window.__FAGGIO_TOKEN__ = "__FAGGIO_SESSION_TOKEN__";</script>
 <style>
   :root {
-    --bg: #0b0e0c;
-    --surface: #111613;
-    --card: #161d19;
-    --border: #1f2b24;
-    --green: #3ddc84;
-    --forest: #238636;
-    --text: #e3ede6;
-    --muted: #7f9487;
+    --bg: #0a0f0d;
+    --surface: #111a16;
+    --card: #15201b;
+    --card-hover: #1a2922;
+    --border: #1e2e27;
+    --green: #34d399;
+    --emerald: #10b981;
+    --forest: #059669;
+    --text: #e3ede8;
+    --muted: #7c968b;
     --dirty: #a3e635;
+    --amber: #f59e0b;
+    --coral: #ef4444;
+    --cyan: #06b6d4;
+    --slate-edge: #264036;
     --warn: #eab308;
     --err: #ef4444;
     --font: ui-monospace, "Cascadia Code", "JetBrains Mono", "Fira Code", Consolas, monospace;
@@ -39,15 +45,15 @@
     border-radius: 4px;
     outline: none;
   }
-  button { cursor: pointer; padding: 5px 10px; transition: border-color .15s, background .15s; }
-  button:hover { border-color: var(--green); }
-  button.primary { background: var(--forest); border-color: var(--green); color: #f0fdf4; font-weight: 600; }
-  button.primary:hover { background: #2ea043; }
+  button { cursor: pointer; padding: 5px 9px; transition: border-color .15s, background .15s, color .15s; }
+  button:hover { border-color: var(--emerald); }
+  button.primary { background: var(--forest); border-color: var(--green); color: #ecfdf5; font-weight: 600; }
+  button.primary:hover { background: var(--emerald); }
   input:focus, select:focus { border-color: var(--green); }
 
   .app {
     display: grid;
-    grid-template-rows: 48px 1fr;
+    grid-template-rows: 50px 1fr;
     height: 100vh;
   }
 
@@ -56,7 +62,7 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 12px;
+    gap: 10px;
     padding: 0 14px;
     background: var(--surface);
     border-bottom: 1px solid var(--border);
@@ -64,16 +70,16 @@
   .brand {
     display: flex;
     align-items: center;
-    gap: 10px;
+    gap: 9px;
     font-weight: 700;
     color: var(--green);
-    letter-spacing: 0.5px;
+    letter-spacing: 0.4px;
     white-space: nowrap;
   }
   .brand-dot {
     width: 8px; height: 8px; border-radius: 50%;
-    background: var(--green);
-    box-shadow: 0 0 8px var(--green);
+    background: var(--emerald);
+    box-shadow: 0 0 8px var(--emerald);
   }
   .repo-controls {
     display: flex;
@@ -82,13 +88,13 @@
     min-width: 0;
   }
   #repoSelect {
-    max-width: 240px;
+    max-width: 210px;
     padding: 4px 8px;
   }
   .badges {
     display: flex;
     align-items: center;
-    gap: 6px;
+    gap: 5px;
     flex-wrap: wrap;
   }
   .badge {
@@ -106,12 +112,38 @@
     display: flex;
     align-items: center;
     gap: 6px;
+    flex-wrap: nowrap;
+  }
+  .mode-switcher {
+    display: inline-flex;
+    align-items: center;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 5px;
+    padding: 2px;
+    gap: 2px;
+  }
+  .mode-btn {
+    background: transparent;
+    border: 1px solid transparent;
+    color: var(--muted);
+    padding: 4px 9px;
+    font-size: 11px;
+    border-radius: 3px;
+    white-space: nowrap;
+  }
+  .mode-btn.active {
+    background: rgba(16, 185, 129, 0.16);
+    border-color: var(--emerald);
+    color: var(--green);
+    font-weight: 600;
   }
   .tab {
     background: transparent;
     border-color: transparent;
     color: var(--muted);
-    padding: 6px 10px;
+    padding: 5px 9px;
+    white-space: nowrap;
   }
   .tab.active {
     color: var(--green);
@@ -123,7 +155,7 @@
   /* Workspace columns */
   .workspace {
     display: grid;
-    grid-template-columns: 300px 1fr 370px;
+    grid-template-columns: 290px 1fr 390px;
     min-height: 0;
     overflow: hidden;
   }
@@ -179,8 +211,18 @@
   }
   .pill.active {
     color: var(--green);
-    border-color: var(--green);
-    background: rgba(61, 220, 132, 0.1);
+    border-color: var(--emerald);
+    background: rgba(16, 185, 129, 0.14);
+  }
+  .pill.amber.active {
+    color: var(--amber);
+    border-color: var(--amber);
+    background: rgba(245, 158, 11, 0.14);
+  }
+  .pill.cyan.active {
+    color: var(--cyan);
+    border-color: var(--cyan);
+    background: rgba(6, 182, 212, 0.14);
   }
   .search-list {
     flex: 1;
@@ -195,7 +237,7 @@
     margin-bottom: 4px;
   }
   .hit-item:hover { background: var(--card); border-color: var(--border); }
-  .hit-item.selected { background: var(--card); border-color: var(--green); }
+  .hit-item.selected { background: var(--card); border-color: var(--emerald); }
   .hit-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
   .hit-name { color: var(--text); font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .hit-kind { color: var(--green); font-size: 10px; text-transform: uppercase; }
@@ -215,25 +257,96 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 10px;
-    padding: 8px 12px;
+    gap: 8px;
+    padding: 7px 12px;
     background: var(--surface);
     border-bottom: 1px solid var(--border);
     flex-wrap: wrap;
   }
-  .toolbar-group { display: flex; align-items: center; gap: 8px; }
+  .toolbar-group { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .seg-group {
+    display: inline-flex;
+    align-items: center;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    padding: 1px;
+    gap: 1px;
+  }
+  .seg-btn {
+    background: transparent;
+    border: none;
+    color: var(--muted);
+    padding: 3px 7px;
+    font-size: 11px;
+    border-radius: 3px;
+  }
+  .seg-btn.active {
+    background: rgba(16, 185, 129, 0.2);
+    color: var(--green);
+    font-weight: 600;
+  }
   .graph-stage {
     flex: 1;
     overflow: auto;
     position: relative;
     background:
-      radial-gradient(circle at 20px 20px, rgba(61, 220, 132, 0.05) 1px, transparent 0);
+      radial-gradient(circle at 20px 20px, rgba(52, 211, 153, 0.05) 1px, transparent 0);
     background-size: 24px 24px;
+  }
+  .canvas-stage {
+    flex: 1;
+    position: relative;
+    overflow: hidden;
+    background:
+      radial-gradient(circle at 18px 18px, rgba(16, 185, 129, 0.06) 1px, transparent 0);
+    background-size: 24px 24px;
+  }
+  #behCanvas {
+    display: block;
+    width: 100%;
+    height: 100%;
+    cursor: grab;
+  }
+  .canvas-overlay-empty {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    pointer-events: none;
+  }
+  .canvas-hud {
+    position: absolute;
+    left: 12px;
+    bottom: 12px;
+    display: flex;
+    gap: 8px;
+    align-items: center;
+    flex-wrap: wrap;
+    background: rgba(17, 26, 22, 0.92);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 6px 10px;
+    font-size: 10.5px;
+    color: var(--muted);
+    pointer-events: auto;
+  }
+  .legend-item { display: inline-flex; align-items: center; gap: 5px; }
+  .legend-swatch { width: 12px; height: 3px; border-radius: 2px; display: inline-block; }
+  .canvas-zoom-box {
+    position: absolute;
+    right: 12px;
+    bottom: 12px;
+    display: flex;
+    gap: 4px;
+    align-items: center;
   }
   .empty-state {
     padding: 40px 24px;
     color: var(--muted);
     text-align: center;
+    max-width: 520px;
   }
   .empty-state strong { color: var(--green); display: block; margin-bottom: 6px; font-size: 13px; }
 
@@ -286,9 +399,61 @@
     flex-direction: column;
     gap: 6px;
   }
-  .insp-fqn { color: var(--green); font-weight: 700; word-break: break-all; }
-  .insp-loc { color: var(--muted); font-size: 11px; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .insp-fqn { color: var(--green); font-weight: 700; word-break: break-all; font-size: 12.5px; }
+  .insp-loc { color: var(--muted); font-size: 11px; display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+  .insp-actions { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; margin-top: 2px; }
+  .idea-link {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 7px;
+    border-radius: 4px;
+    border: 1px solid rgba(16, 185, 129, 0.45);
+    background: rgba(16, 185, 129, 0.12);
+    color: var(--green);
+    text-decoration: none;
+    font-size: 10.5px;
+    font-weight: 600;
+  }
+  .idea-link:hover { background: rgba(16, 185, 129, 0.24); }
   .insp-body { flex: 1; overflow: auto; padding: 10px 12px; display: flex; flex-direction: column; gap: 10px; }
+  .metrics-row {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 6px;
+  }
+  .metric-box {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    padding: 6px 8px;
+  }
+  .metric-k { color: var(--muted); font-size: 9.5px; text-transform: uppercase; }
+  .metric-v { color: var(--text); font-size: 13px; font-weight: 700; margin-top: 1px; }
+  .meta-section {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    padding: 8px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .meta-lbl { color: var(--muted); font-size: 10px; text-transform: uppercase; }
+  .tag-row { display: flex; flex-wrap: wrap; gap: 4px; }
+  .tag-pill {
+    font-size: 10px;
+    padding: 1px 6px;
+    border-radius: 10px;
+    border: 1px solid var(--border);
+    background: var(--bg);
+    color: var(--text);
+  }
+  .tag-pill.eff-direct { border-color: var(--coral); color: #fca5a5; background: rgba(239, 68, 68, 0.12); }
+  .tag-pill.eff-bubbled { border-color: var(--amber); color: #fcd34d; background: rgba(245, 158, 11, 0.12); border-style: dashed; }
+  .tag-pill.mutates { border-color: var(--emerald); color: var(--green); background: rgba(16, 185, 129, 0.12); }
+  .tag-pill.transforms { border-color: var(--cyan); color: #67e8f9; background: rgba(6, 182, 212, 0.12); }
+  .tag-pill.entrypoint { border-color: var(--green); color: #ecfdf5; background: rgba(16, 185, 129, 0.25); font-weight: 700; }
   .code-box {
     background: var(--bg);
     border: 1px solid var(--border);
@@ -296,7 +461,7 @@
     padding: 10px;
     white-space: pre;
     overflow-x: auto;
-    font-size: 11.5px;
+    font-size: 11px;
     color: var(--text);
     line-height: 1.5;
   }
@@ -308,7 +473,7 @@
     cursor: pointer;
     margin-bottom: 4px;
   }
-  .callee-item:hover { border-color: var(--green); }
+  .callee-item:hover { border-color: var(--emerald); background: var(--card-hover); }
   .callee-edge { color: var(--green); font-size: 10px; }
   .callee-sig { color: var(--muted); font-size: 10.5px; margin-top: 2px; word-break: break-all; }
 </style>
@@ -318,7 +483,7 @@
   <header class="topbar">
     <div class="brand">
       <span class="brand-dot"></span>
-      <span>faggio // ast-graph</span>
+      <span>faggio // graph</span>
     </div>
     <div class="repo-controls">
       <select id="repoSelect" title="Switch indexed repository"></select>
@@ -331,7 +496,10 @@
       </div>
     </div>
     <div class="tabs">
-      <button class="tab active" data-view="graph">Graph Explorer</button>
+      <div class="mode-switcher" role="group" aria-label="Graph Explorer Mode">
+        <button class="mode-btn active" id="modeSwimlaneBtn" data-mode="swimlane">Swimlane Trace</button>
+        <button class="mode-btn" id="modeBehavioralBtn" data-mode="behavioral">Behavioral Graph</button>
+      </div>
       <button class="tab" data-view="telemetry">Token Telemetry</button>
       <button class="tab" data-view="logs">Event Logs</button>
       <button class="primary" id="reindexBtn">Re-Index</button>
@@ -339,7 +507,7 @@
   </header>
 
   <div class="workspace">
-    <!-- Left Rail -->
+    <!-- Shared Left Search Rail -->
     <aside class="rail">
       <div class="rail-head">
         <div class="search-wrap">
@@ -352,6 +520,7 @@
           <button class="pill" data-kind="interface">interface</button>
           <button class="pill" data-kind="class">class</button>
           <button class="pill" data-kind="method">method</button>
+          <button class="pill" data-kind="field">field</button>
         </div>
       </div>
       <div class="search-list" id="searchList"></div>
@@ -359,8 +528,8 @@
 
     <!-- Center Views -->
     <main class="center">
-      <!-- View 1: Swimlane Graph Explorer -->
-      <section class="view active" id="view-graph">
+      <!-- View 1A: GitUp-Style Swimlane Explorer -->
+      <section class="view active" id="view-swimlane">
         <div class="toolbar">
           <div class="toolbar-group">
             <span style="color:var(--muted)">Seed:</span>
@@ -385,9 +554,59 @@
           </div>
         </div>
         <div class="graph-stage" id="graphStage">
-          <div class="empty-state">
+          <div class="empty-state" style="margin:auto;">
             <strong>GitUp-Style Deterministic Swimlane Explorer</strong>
             Use the left search rail (press <code>/</code>, <code>Up/Down</code>, <code>Enter</code>) to trace XML routes, contracts, concrete implementations, and uncommitted <code>[dirty]</code> edits.
+          </div>
+        </div>
+      </section>
+
+      <!-- View 1B: Neo4j-Style Force-Directed Behavioral Graph -->
+      <section class="view" id="view-behavioral">
+        <div class="toolbar">
+          <div class="toolbar-group">
+            <span style="color:var(--muted)">Hops:</span>
+            <div class="seg-group" id="behHopsGroup">
+              <button class="seg-btn" data-hops="1">1</button>
+              <button class="seg-btn active" data-hops="2">2</button>
+              <button class="seg-btn" data-hops="3">3</button>
+            </div>
+            <span style="color:var(--muted);margin-left:4px;">Direction:</span>
+            <div class="seg-group" id="behDirGroup">
+              <button class="seg-btn active" data-dir="both">Both</button>
+              <button class="seg-btn" data-dir="in">Incoming</button>
+              <button class="seg-btn" data-dir="out">Outgoing</button>
+            </div>
+            <span class="badge" id="behStatsBadge" style="margin-left:4px;">nodes: <b>0</b> links: <b>0</b></span>
+          </div>
+          <div class="toolbar-group">
+            <button class="pill" id="chipOnlyBehavioral">Only Behavioral Edges</button>
+            <button class="pill amber" id="chipHighlightSinks">Highlight I/O Sinks</button>
+            <button class="pill cyan" id="chipBubbleEffects">Bubble Effects</button>
+            <button id="btnUnpinAll" title="Release all dragged/pinned nodes">Unpin All</button>
+            <button id="btnResetLayout" title="Clear pins, recenter camera, and re-run force layout">Reset Layout</button>
+          </div>
+        </div>
+        <div class="canvas-stage" id="behStage">
+          <canvas id="behCanvas"></canvas>
+          <div class="canvas-overlay-empty" id="behEmptyOverlay">
+            <div class="empty-state">
+              <strong>Neo4j-Style Interactive Behavioral Graph</strong>
+              Select a symbol from the left search rail to launch the live 60 FPS behavioral physics graph. Double-click any node to expand 1 hop; drag to pin; single-click to inspect neighborhood, mutations, transforms, and I/O sinks.
+            </div>
+          </div>
+          <div class="canvas-hud">
+            <span class="legend-item"><span class="legend-swatch" style="background:#264036"></span>CALLS</span>
+            <span class="legend-item"><span class="legend-swatch" style="background:#10b981"></span>MUTATES_PARAM</span>
+            <span class="legend-item"><span class="legend-swatch" style="background:#06b6d4"></span>TRANSFORMS_TO</span>
+            <span class="legend-item"><span class="legend-swatch" style="background:#f59e0b"></span>WRITES_FIELD</span>
+            <span class="legend-item"><span class="legend-swatch" style="background:#34d399;height:4px"></span>XML_MAPS_TO</span>
+            <span class="legend-item"><span class="legend-swatch" style="background:#ef4444"></span>I/O Sink</span>
+          </div>
+          <div class="canvas-zoom-box">
+            <button id="btnZoomOut" title="Zoom out">-</button>
+            <button id="btnZoomFit" title="Fit graph to view">Fit</button>
+            <button id="btnZoomIn" title="Zoom in">+</button>
           </div>
         </div>
       </section>
@@ -406,8 +625,8 @@
             <div class="panel-title">
               <span>Per-Tool Raw vs. Served Tokens</span>
               <span style="font-size:11px;color:var(--muted)">
-                <span style="color:#238636">■</span> Raw Tokens &nbsp;
-                <span style="color:#3ddc84">■</span> Served Tokens
+                <span style="color:#059669">■</span> Raw Tokens &nbsp;
+                <span style="color:#34d399">■</span> Served Tokens
               </span>
             </div>
             <div id="telemetryChart"></div>
@@ -468,16 +687,31 @@
       <div class="insp-head">
         <div class="insp-fqn" id="inspFqn">No symbol selected</div>
         <div class="insp-loc" id="inspLoc">Click any node or search hit to inspect</div>
-        <div style="display:flex;gap:6px;align-items:center;margin-top:4px;">
+        <div class="insp-actions">
           <button class="pill active" id="modeSliceBtn">Exact Source Slice</button>
           <button class="pill" id="modeSkelBtn">AST Skeleton</button>
+          <a class="idea-link" id="ideaOpenLink" href="#" style="display:none;" title="Open file and line in IntelliJ IDEA">Open in IDEA</a>
           <span class="badge" id="inspReduction" style="margin-left:auto;">-</span>
         </div>
       </div>
       <div class="insp-body">
-        <pre class="code-box" id="inspCode">// Select a symbol to view its exact disk byte slice or AST skeleton.</pre>
+        <div id="inspBehaviorPanel" style="display:none;flex-direction:column;gap:8px;">
+          <div class="metrics-row">
+            <div class="metric-box"><div class="metric-k">fan_in</div><div class="metric-v" id="inspFanIn">0</div></div>
+            <div class="metric-box"><div class="metric-k">fan_out</div><div class="metric-v" id="inspFanOut">0</div></div>
+            <div class="metric-box"><div class="metric-k">kind</div><div class="metric-v" id="inspKindVal" style="font-size:11px;">-</div></div>
+          </div>
+          <div class="meta-section" id="inspMetaTags" style="display:none;"></div>
+        </div>
+        <pre class="code-box" id="inspCode">// Select a symbol to view its behavioral profile, edge flows, and exact byte slice.</pre>
+        <div id="inspEdgesSection" style="display:none;">
+          <div style="color:var(--muted);font-size:10.5px;margin-bottom:6px;text-transform:uppercase;" id="inspInHeader">Incoming Edges</div>
+          <div id="inspInEdges" style="margin-bottom:8px;"></div>
+          <div style="color:var(--muted);font-size:10.5px;margin-bottom:6px;text-transform:uppercase;" id="inspOutHeader">Outgoing Edges</div>
+          <div id="inspOutEdges"></div>
+        </div>
         <div>
-          <div style="color:var(--muted);font-size:11px;margin-bottom:6px;text-transform:uppercase;">Outgoing Targets</div>
+          <div style="color:var(--muted);font-size:10.5px;margin-bottom:6px;text-transform:uppercase;">Outgoing Targets (SQLite/Overlay)</div>
           <div id="inspCallees"></div>
         </div>
       </div>
@@ -491,18 +725,44 @@
   const state = {
     repos: [],
     repoHash: "",
+    repoRootPath: "",
     hits: [],
     selectedIdx: -1,
     kindFilter: "",
-    activeView: "graph",
+    activeView: "swimlane",
+    graphMode: "swimlane",
     traceSeed: "",
     traceData: null,
     inspData: null,
+    inspNode: null,
     inspMode: "slice",
     logSource: "",
     logLevel: "",
     logsCache: [],
-    logTimer: null
+    logTimer: null,
+    beh: {
+      hops: 2,
+      direction: "both",
+      onlyBehavioral: false,
+      highlightSinks: false,
+      bubbleEffects: false,
+      rootId: "",
+      truncated: false,
+      nodes: [],
+      nodeMap: new Map(),
+      links: [],
+      linkKeys: new Set(),
+      selectedId: null,
+      hoverId: null,
+      alpha: 0,
+      cam: { x: 0, y: 0, scale: 1 },
+      dragNode: null,
+      dragMoved: false,
+      panning: false,
+      lastPointer: { x: 0, y: 0 },
+      downPos: { x: 0, y: 0 },
+      rafId: 0
+    }
   };
 
   async function api(url, opts = {}) {
@@ -528,6 +788,13 @@
     return new Date(ts * 1000).toLocaleTimeString();
   }
 
+  function joinAbsPath(root, rel) {
+    if (!root || !rel) return "";
+    const cleanRoot = root.replace(/\\/g, "/").replace(/\/+$/, "");
+    const cleanRel = rel.replace(/\\/g, "/").replace(/^\/+/, "");
+    return `${cleanRoot}/${cleanRel}`;
+  }
+
   async function loadRepos() {
     const data = await api("/api/repos");
     state.repos = data.repos || [];
@@ -548,17 +815,22 @@
       state.repoHash = state.repos[0].repo_hash;
     }
     sel.value = state.repoHash;
+    const activeRepo = state.repos.find(r => r.repo_hash === state.repoHash);
+    state.repoRootPath = activeRepo ? activeRepo.root_path : "";
     await refreshRepoContext();
   }
 
   async function refreshRepoContext() {
     if (!state.repoHash) return;
+    const activeRepo = state.repos.find(r => r.repo_hash === state.repoHash);
+    state.repoRootPath = activeRepo ? activeRepo.root_path : "";
     await Promise.all([loadStats(), runSearch(), refreshActiveView()]);
   }
 
   async function loadStats() {
     if (!state.repoHash) return;
     const st = await api(`/api/stats?repo=${encodeURIComponent(state.repoHash)}`);
+    if (st.root_path) state.repoRootPath = st.root_path;
     document.getElementById("bSha").textContent = st.head_sha ? st.head_sha.slice(0, 8) : "no-git";
     document.getElementById("bFiles").textContent = st.file_count;
     document.getElementById("bSymbols").textContent = st.symbol_count;
@@ -569,8 +841,8 @@
 
   async function runSearch() {
     if (!state.repoHash) return;
-    const q = document.getElementById("searchInput").value.trim() || "a";
-    const params = new URLSearchParams({ repo: state.repoHash, query: q, limit: "40" });
+    const q = document.getElementById("searchInput").value.trim();
+    const params = new URLSearchParams({ repo: state.repoHash, query: q, limit: "50" });
     if (state.kindFilter) params.set("kind", state.kindFilter);
     const data = await api(`/api/search?${params.toString()}`);
     state.hits = data.hits || [];
@@ -602,18 +874,78 @@
         state.selectedIdx = Number(el.dataset.idx);
         renderSearchList();
         const hit = state.hits[state.selectedIdx];
-        if (hit) selectAndTrace(hit.fqn);
+        if (hit) selectAndExplore(hit.fqn);
       });
     });
   }
 
-  async function selectAndTrace(fqn) {
+  async function selectAndExplore(fqn) {
     state.traceSeed = fqn;
     document.getElementById("traceSeedLabel").textContent = fqn;
-    switchView("graph");
-    await Promise.all([runTrace(fqn), inspectSymbol(fqn)]);
+    if (state.activeView !== "swimlane" && state.activeView !== "behavioral") {
+      switchGraphMode(state.graphMode);
+    }
+    if (state.graphMode === "behavioral") {
+      await loadBehavioralGraph(fqn);
+      const rootNode = state.beh.nodeMap.get(state.beh.rootId) || state.beh.nodeMap.get(fqn) || null;
+      if (rootNode) {
+        state.beh.selectedId = rootNode.id;
+        state.inspNode = rootNode;
+      }
+      await inspectSymbol(rootNode ? rootNode.fqn : fqn, rootNode);
+    } else {
+      await Promise.all([runTrace(fqn), inspectSymbol(fqn, null)]);
+    }
   }
 
+  function switchGraphMode(mode) {
+    state.graphMode = mode;
+    state.activeView = mode;
+    document.getElementById("modeSwimlaneBtn").classList.toggle("active", mode === "swimlane");
+    document.getElementById("modeBehavioralBtn").classList.toggle("active", mode === "behavioral");
+    document.querySelectorAll(".tab").forEach(btn => btn.classList.remove("active"));
+    document.querySelectorAll(".view").forEach(sec => {
+      sec.classList.toggle("active", sec.id === `view-${mode}`);
+    });
+    if (mode === "behavioral") {
+      resizeBehCanvas();
+      startBehLoop();
+      if (state.traceSeed && state.beh.rootId !== state.traceSeed) {
+        loadBehavioralGraph(state.traceSeed).then(() => {
+          const rootNode = state.beh.nodeMap.get(state.beh.rootId) || null;
+          if (rootNode) {
+            state.beh.selectedId = rootNode.id;
+            inspectSymbol(rootNode.fqn, rootNode);
+          }
+        }).catch(err => console.error(err));
+      }
+    } else if (mode === "swimlane" && state.traceSeed) {
+      runTrace(state.traceSeed).catch(err => console.error(err));
+    }
+  }
+
+  function switchView(viewName) {
+    state.activeView = viewName;
+    document.getElementById("modeSwimlaneBtn").classList.remove("active");
+    document.getElementById("modeBehavioralBtn").classList.remove("active");
+    document.querySelectorAll(".tab").forEach(btn => {
+      btn.classList.toggle("active", btn.dataset.view === viewName);
+    });
+    document.querySelectorAll(".view").forEach(sec => {
+      sec.classList.toggle("active", sec.id === `view-${viewName}`);
+    });
+    refreshActiveView();
+  }
+
+  async function refreshActiveView() {
+    if (state.activeView === "telemetry") await loadStats();
+    if (state.activeView === "logs") await loadLogs();
+    if (state.activeView === "behavioral" && state.traceSeed) await loadBehavioralGraph(state.traceSeed);
+  }
+
+  // =========================================================================
+  // 1. Existing GitUp-Style Swimlane Renderer (Preserved)
+  // =========================================================================
   async function runTrace(fqn) {
     if (!state.repoHash || !fqn) return;
     const dir = document.getElementById("traceDir").value;
@@ -629,7 +961,7 @@
     const nodes = data.nodes || [];
     const edges = data.edges || [];
     if (!nodes.length) {
-      stage.innerHTML = "<div class='empty-state'><strong>No graph nodes found</strong>Try increasing hops or selecting a different symbol.</div>";
+      stage.innerHTML = "<div class='empty-state' style='margin:auto;'><strong>No graph nodes found</strong>Try increasing hops or selecting a different symbol.</div>";
       return;
     }
 
@@ -661,17 +993,15 @@
     });
 
     let svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${svgW}" height="${svgH}" style="display:block;">`;
-    // Lane backgrounds & rails
     laneTitles.forEach((title, idx) => {
       const lx = padX + idx * (colW + colGap);
       const railX = lx + colW / 2;
-      const accent = idx === 3 ? "#a3e635" : "#3ddc84";
-      svg += `<rect x="${lx}" y="10" width="${colW}" height="${svgH - 20}" rx="6" fill="#111613" stroke="#1f2b24" />`;
-      svg += `<line x1="${railX}" y1="${headerH}" x2="${railX}" y2="${svgH - 18}" stroke="#1f2b24" stroke-dasharray="4 4" />`;
+      const accent = idx === 3 ? "#a3e635" : "#34d399";
+      svg += `<rect x="${lx}" y="10" width="${colW}" height="${svgH - 20}" rx="6" fill="#111a16" stroke="#1e2e27" />`;
+      svg += `<line x1="${railX}" y1="${headerH}" x2="${railX}" y2="${svgH - 18}" stroke="#1e2e27" stroke-dasharray="4 4" />`;
       svg += `<text x="${lx + 12}" y="30" fill="${accent}" font-size="11" font-weight="700">${esc(title)}</text>`;
     });
 
-    // Cubic Bezier edges
     edges.forEach((e, idx) => {
       const a = pos.get(e.source_fqn);
       const b = pos.get(e.target_fqn);
@@ -684,33 +1014,32 @@
       const dx = sameCol ? 55 : Math.max(50, Math.abs(x2 - x1) * 0.5);
       const c1x = sameCol ? x1 + dx : (a.x < b.x ? x1 + dx : x1 - dx);
       const c2x = sameCol ? x2 + dx : (a.x < b.x ? x2 - dx : x2 + dx);
-      const stroke = e.is_dirty ? "#a3e635" : (e.edge_type === "XML_MAPS_TO" ? "#3ddc84" : "#238636");
+      const stroke = e.is_dirty ? "#a3e635" : (e.edge_type === "XML_MAPS_TO" ? "#34d399" : "#059669");
       svg += `<path d="M ${x1} ${y1} C ${c1x} ${y1}, ${c2x} ${y2}, ${x2} ${y2}" fill="none" stroke="${stroke}" stroke-width="1.8" opacity="0.88" />`;
       svg += `<circle cx="${x2}" cy="${y2}" r="3.2" fill="${stroke}" />`;
       const mx = (x1 + c1x + c2x + x2) / 4;
       const my = (y1 + y2) / 2 + ((idx % 2 === 0) ? -6 : 10);
-      svg += `<rect x="${mx - 36}" y="${my - 9}" width="72" height="14" rx="3" fill="#0b0e0c" stroke="#1f2b24" />`;
-      svg += `<text x="${mx}" y="${my + 1}" text-anchor="middle" fill="${e.is_dirty ? "#a3e635" : "#7f9487"}" font-size="9">${esc(e.edge_type)}</text>`;
+      svg += `<rect x="${mx - 36}" y="${my - 9}" width="72" height="14" rx="3" fill="#0a0f0d" stroke="#1e2e27" />`;
+      svg += `<text x="${mx}" y="${my + 1}" text-anchor="middle" fill="${e.is_dirty ? "#a3e635" : "#7c968b"}" font-size="9">${esc(e.edge_type)}</text>`;
     });
 
-    // Nodes
     pos.forEach(({ x, y, node }) => {
       const isSeed = node.fqn === data.seed_fqn;
-      const stroke = node.is_dirty ? "#a3e635" : (isSeed ? "#3ddc84" : "#1f2b24");
+      const stroke = node.is_dirty ? "#a3e635" : (isSeed ? "#34d399" : "#1e2e27");
       const sw = isSeed || node.is_dirty ? 2 : 1.2;
       svg += `<g class="graph-node" data-fqn="${esc(node.fqn)}" style="cursor:pointer">`;
-      svg += `<rect x="${x}" y="${y}" width="${nodeW}" height="${nodeH}" rx="5" fill="#161d19" stroke="${stroke}" stroke-width="${sw}" />`;
-      svg += `<text x="${x + 10}" y="${y + 19}" fill="${node.is_dirty ? "#a3e635" : "#e3ede6"}" font-size="11.5" font-weight="700">${esc(trunc(node.short_name, 22))}</text>`;
-      svg += `<text x="${x + nodeW - 8}" y="${y + 18}" text-anchor="end" fill="#3ddc84" font-size="9.5">${esc(node.kind)}${node.is_dirty ? " [dirty]" : ""}</text>`;
-      svg += `<text x="${x + 10}" y="${y + 36}" fill="#7f9487" font-size="9.5">${esc(trunc(node.fqn, 31))}</text>`;
-      svg += `<text x="${x + 10}" y="${y + 49}" fill="#7f9487" font-size="9">${esc(trunc(node.rel_path, 26))}:${node.start_line}</text>`;
+      svg += `<rect x="${x}" y="${y}" width="${nodeW}" height="${nodeH}" rx="5" fill="#15201b" stroke="${stroke}" stroke-width="${sw}" />`;
+      svg += `<text x="${x + 10}" y="${y + 19}" fill="${node.is_dirty ? "#a3e635" : "#e3ede8"}" font-size="11.5" font-weight="700">${esc(trunc(node.short_name, 22))}</text>`;
+      svg += `<text x="${x + nodeW - 8}" y="${y + 18}" text-anchor="end" fill="#34d399" font-size="9.5">${esc(node.kind)}${node.is_dirty ? " [dirty]" : ""}</text>`;
+      svg += `<text x="${x + 10}" y="${y + 36}" fill="#7c968b" font-size="9.5">${esc(trunc(node.fqn, 31))}</text>`;
+      svg += `<text x="${x + 10}" y="${y + 49}" fill="#7c968b" font-size="9">${esc(trunc(node.rel_path, 26))}:${node.start_line}</text>`;
       svg += `</g>`;
     });
     svg += "</svg>";
     stage.innerHTML = svg;
 
     stage.querySelectorAll(".graph-node").forEach(g => {
-      g.addEventListener("click", () => inspectSymbol(g.dataset.fqn));
+      g.addEventListener("click", () => inspectSymbol(g.dataset.fqn, null));
     });
   }
 
@@ -718,37 +1047,1043 @@
     return s && s.length > max ? s.slice(0, max - 1) + "…" : (s || "");
   }
 
-  async function inspectSymbol(fqn) {
-    if (!state.repoHash || !fqn) return;
+  // =========================================================================
+  // 2. Neo4j-Style Force-Directed Behavioral Canvas (Barnes-Hut Quadtree)
+  // =========================================================================
+  function nodeRadius(n) {
+    return Math.min(34, Math.max(15, 15 + Math.log2(1 + (n.fan_in || 0)) * 4.5));
+  }
+
+  function parseEffectsList(effStr) {
+    return String(effStr || "")
+      .split(",")
+      .map(s => s.trim())
+      .filter(Boolean);
+  }
+
+  function effectBadgeColor(effectsList) {
+    const direct = effectsList.filter(e => !e.startsWith("~"));
+    const hasCritical = direct.some(e => e === "DB_IO" || e === "FILE_IO");
+    if (hasCritical) return "#ef4444";
+    return "#f59e0b";
+  }
+
+  function effectiveFlowKind(link) {
+    const fk = link.flow_kind || link.edge_type || "CALLS";
+    if (fk === "CALLS") {
+      const targetNode = state.beh.nodeMap.get(link.target);
+      if (targetNode && targetNode.transforms) {
+        return "TRANSFORMS_TO";
+      }
+    }
+    return fk;
+  }
+
+  async function fetchGraphPayload(symbol, hops, direction) {
     const params = new URLSearchParams({
-      repo: state.repoHash, fqn, callees: "true", skeleton: "true"
+      repo: state.repoHash,
+      symbol,
+      hops: String(hops),
+      direction,
+      only_behavioral: String(state.beh.onlyBehavioral),
+      bubble_effects: String(state.beh.bubbleEffects),
+      limit: "200"
     });
-    const data = await api(`/api/symbol?${params.toString()}`);
-    state.inspData = data;
+    return api(`/api/graph?${params.toString()}`);
+  }
+
+  async function loadBehavioralGraph(symbol) {
+    if (!state.repoHash || !symbol) return;
+    const data = await fetchGraphPayload(symbol, state.beh.hops, state.beh.direction);
+    const b = state.beh;
+    b.rootId = data.root_id || "";
+    b.truncated = !!data.truncated;
+    b.nodes = [];
+    b.nodeMap.clear();
+    b.links = [];
+    b.linkKeys.clear();
+    b.selectedId = b.rootId || null;
+    b.cam = { x: 0, y: 0, scale: 1 };
+
+    const rawNodes = data.nodes || [];
+    const count = rawNodes.length;
+    rawNodes.forEach((raw, idx) => {
+      const isRoot = raw.id === b.rootId;
+      const angle = (idx / Math.max(1, count)) * Math.PI * 2;
+      const ring = isRoot ? 0 : (75 + Math.sqrt(idx + 1) * 45);
+      const node = Object.assign({}, raw, {
+        x: isRoot ? 0 : Math.cos(angle) * ring,
+        y: isRoot ? 0 : Math.sin(angle) * ring,
+        vx: 0,
+        vy: 0,
+        pinned: false,
+        radius: nodeRadius(raw)
+      });
+      b.nodes.push(node);
+      b.nodeMap.set(node.id, node);
+    });
+
+    (data.links || []).forEach(l => {
+      const key = `${l.source}=>${l.target}:${l.edge_type}`;
+      if (!b.linkKeys.has(key) && b.nodeMap.has(l.source) && b.nodeMap.has(l.target)) {
+        b.linkKeys.add(key);
+        b.links.push(Object.assign({}, l));
+      }
+    });
+
+    updateBehHudAndEmpty();
+    b.alpha = 1.0;
+    startBehLoop();
+  }
+
+  async function expandBehavioralNode(nodeId) {
+    if (!state.repoHash || !nodeId) return;
+    const anchor = state.beh.nodeMap.get(nodeId);
+    const data = await fetchGraphPayload(nodeId, 1, "both");
+    const b = state.beh;
+    const ax = anchor ? anchor.x : 0;
+    const ay = anchor ? anchor.y : 0;
+
+    let added = 0;
+    const incoming = (data.nodes || []).filter(n => !b.nodeMap.has(n.id));
+    incoming.forEach((raw, idx) => {
+      const angle = (idx / Math.max(1, incoming.length)) * Math.PI * 2;
+      const dist = 95 + (idx % 3) * 28;
+      const node = Object.assign({}, raw, {
+        x: ax + Math.cos(angle) * dist,
+        y: ay + Math.sin(angle) * dist,
+        vx: 0,
+        vy: 0,
+        pinned: false,
+        radius: nodeRadius(raw)
+      });
+      b.nodes.push(node);
+      b.nodeMap.set(node.id, node);
+      added++;
+    });
+
+    // Update metadata for existing nodes without disturbing their coordinates or pinned state
+    (data.nodes || []).forEach(raw => {
+      const existing = b.nodeMap.get(raw.id);
+      if (existing) {
+        existing.effects = raw.effects || existing.effects;
+        existing.derived_effects = raw.derived_effects || existing.derived_effects;
+        existing.mutates = raw.mutates || existing.mutates;
+        existing.transforms = raw.transforms || existing.transforms;
+        existing.fan_in = raw.fan_in ?? existing.fan_in;
+        existing.fan_out = raw.fan_out ?? existing.fan_out;
+        existing.is_entrypoint = raw.is_entrypoint ?? existing.is_entrypoint;
+        existing.radius = nodeRadius(existing);
+      }
+    });
+
+    (data.links || []).forEach(l => {
+      const key = `${l.source}=>${l.target}:${l.edge_type}`;
+      if (!b.linkKeys.has(key) && b.nodeMap.has(l.source) && b.nodeMap.has(l.target)) {
+        b.linkKeys.add(key);
+        b.links.push(Object.assign({}, l));
+        added++;
+      }
+    });
+
+    if (data.truncated) b.truncated = true;
+    updateBehHudAndEmpty();
+    if (added > 0) {
+      b.alpha = Math.max(b.alpha, 0.72);
+    }
+    if (anchor && state.beh.selectedId === anchor.id) {
+      await inspectSymbol(anchor.fqn, anchor);
+    }
+  }
+
+  function updateBehHudAndEmpty() {
+    const b = state.beh;
+    document.getElementById("behEmptyOverlay").style.display = b.nodes.length ? "none" : "flex";
+    const truncTag = b.truncated ? " <span style='color:var(--amber)'>[truncated]</span>" : "";
+    document.getElementById("behStatsBadge").innerHTML =
+      `nodes: <b>${b.nodes.length}</b> links: <b>${b.links.length}</b>${truncTag}`;
+  }
+
+  // Barnes-Hut Quadtree
+  function buildQuadtree(nodes) {
+    if (!nodes.length) return null;
+    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+    for (let i = 0; i < nodes.length; i++) {
+      const n = nodes[i];
+      if (n.x < minX) minX = n.x;
+      if (n.y < minY) minY = n.y;
+      if (n.x > maxX) maxX = n.x;
+      if (n.y > maxY) maxY = n.y;
+    }
+    const size = Math.max(maxX - minX, maxY - minY, 100) + 40;
+    const root = {
+      x: (minX + maxX) * 0.5 - size * 0.5,
+      y: (minY + maxY) * 0.5 - size * 0.5,
+      size,
+      mass: 0,
+      cx: 0,
+      cy: 0,
+      body: null,
+      children: null
+    };
+    for (let i = 0; i < nodes.length; i++) {
+      insertQuad(root, nodes[i], 0);
+    }
+    return root;
+  }
+
+  function insertQuad(q, node, depth) {
+    if (q.mass === 0) {
+      q.body = node;
+      q.mass = 1;
+      q.cx = node.x;
+      q.cy = node.y;
+      return;
+    }
+    if (depth >= 20) {
+      const total = q.mass + 1;
+      q.cx = (q.cx * q.mass + node.x) / total;
+      q.cy = (q.cy * q.mass + node.y) / total;
+      q.mass = total;
+      return;
+    }
+    if (!q.children) {
+      const hs = q.size * 0.5;
+      q.children = [
+        { x: q.x, y: q.y, size: hs, mass: 0, cx: 0, cy: 0, body: null, children: null },
+        { x: q.x + hs, y: q.y, size: hs, mass: 0, cx: 0, cy: 0, body: null, children: null },
+        { x: q.x, y: q.y + hs, size: hs, mass: 0, cx: 0, cy: 0, body: null, children: null },
+        { x: q.x + hs, y: q.y + hs, size: hs, mass: 0, cx: 0, cy: 0, body: null, children: null }
+      ];
+      if (q.body) {
+        const old = q.body;
+        q.body = null;
+        insertQuad(q.children[quadIndex(q, old.x, old.y)], old, depth + 1);
+      }
+    }
+    const total = q.mass + 1;
+    q.cx = (q.cx * q.mass + node.x) / total;
+    q.cy = (q.cy * q.mass + node.y) / total;
+    q.mass = total;
+    insertQuad(q.children[quadIndex(q, node.x, node.y)], node, depth + 1);
+  }
+
+  function quadIndex(q, px, py) {
+    const mx = q.x + q.size * 0.5;
+    const my = q.y + q.size * 0.5;
+    return (px >= mx ? 1 : 0) + (py >= my ? 2 : 0);
+  }
+
+  function applyRepulsion(q, node, alpha, repConst, theta) {
+    if (!q || q.mass === 0) return;
+    if (!q.children && q.body === node) return;
+    let dx = node.x - q.cx;
+    let dy = node.y - q.cy;
+    let distSq = dx * dx + dy * dy;
+    if (distSq < 1e-4) {
+      dx = ((node.id.charCodeAt(0) % 7) - 3) * 0.5 || 0.4;
+      dy = ((node.id.charCodeAt(node.id.length - 1) % 7) - 3) * 0.5 || -0.4;
+      distSq = dx * dx + dy * dy;
+    }
+    const dist = Math.sqrt(distSq);
+    if (!q.children || (q.size / dist) < theta) {
+      const clampedSq = Math.max(distSq, 144);
+      const force = (repConst * q.mass * alpha) / clampedSq;
+      node.vx += (dx / dist) * force;
+      node.vy += (dy / dist) * force;
+      return;
+    }
+    for (let i = 0; i < 4; i++) {
+      applyRepulsion(q.children[i], node, alpha, repConst, theta);
+    }
+  }
+
+  function stepBehPhysics() {
+    const b = state.beh;
+    if (b.nodes.length === 0) return;
+    if (b.alpha < 0.004 && !b.dragNode) return;
+
+    const alpha = Math.max(b.alpha, b.dragNode ? 0.08 : 0);
+    const qt = buildQuadtree(b.nodes);
+    const repConst = 1950;
+    const theta = 0.72;
+
+    for (let i = 0; i < b.nodes.length; i++) {
+      const n = b.nodes[i];
+      if (n.pinned || n === b.dragNode) continue;
+      applyRepulsion(qt, n, alpha, repConst, theta);
+      // Gentle centering toward world origin
+      n.vx -= n.x * 0.015 * alpha;
+      n.vy -= n.y * 0.015 * alpha;
+    }
+
+    // Spring forces along links
+    for (let i = 0; i < b.links.length; i++) {
+      const l = b.links[i];
+      const u = b.nodeMap.get(l.source);
+      const v = b.nodeMap.get(l.target);
+      if (!u || !v || u === v) continue;
+      let dx = v.x - u.x;
+      let dy = v.y - u.y;
+      const dist = Math.sqrt(dx * dx + dy * dy) || 1;
+      const restLen = 130 + (u.radius + v.radius) * 0.8;
+      const k = 0.055 * alpha;
+      const f = (dist - restLen) * k;
+      const fx = (dx / dist) * f;
+      const fy = (dy / dist) * f;
+      if (!u.pinned && u !== b.dragNode) {
+        u.vx += fx;
+        u.vy += fy;
+      }
+      if (!v.pinned && v !== b.dragNode) {
+        v.vx -= fx;
+        v.vy -= fy;
+      }
+    }
+
+    for (let i = 0; i < b.nodes.length; i++) {
+      const n = b.nodes[i];
+      if (n.pinned || n === b.dragNode) {
+        n.vx = 0;
+        n.vy = 0;
+        continue;
+      }
+      n.vx *= 0.82;
+      n.vy *= 0.82;
+      const spd = Math.sqrt(n.vx * n.vx + n.vy * n.vy);
+      if (spd > 26) {
+        n.vx = (n.vx / spd) * 26;
+        n.vy = (n.vy / spd) * 26;
+      }
+      n.x += n.vx;
+      n.y += n.vy;
+    }
+
+    b.alpha *= 0.985;
+  }
+
+  function resizeBehCanvas() {
+    const stage = document.getElementById("behStage");
+    const canvas = document.getElementById("behCanvas");
+    if (!stage || !canvas) return;
+    const rect = stage.getBoundingClientRect();
+    const dpr = window.devicePixelRatio || 1;
+    const w = Math.max(100, Math.floor(rect.width));
+    const h = Math.max(100, Math.floor(rect.height));
+    if (canvas.width !== Math.floor(w * dpr) || canvas.height !== Math.floor(h * dpr)) {
+      canvas.width = Math.floor(w * dpr);
+      canvas.height = Math.floor(h * dpr);
+    }
+  }
+
+  function startBehLoop() {
+    if (state.beh.rafId) return;
+    const frame = (now) => {
+      if (state.activeView !== "behavioral") {
+        state.beh.rafId = 0;
+        return;
+      }
+      resizeBehCanvas();
+      stepBehPhysics();
+      drawBehCanvas(now);
+      state.beh.rafId = requestAnimationFrame(frame);
+    };
+    state.beh.rafId = requestAnimationFrame(frame);
+  }
+
+  function screenToWorld(sx, sy) {
+    const stage = document.getElementById("behStage");
+    const rect = stage.getBoundingClientRect();
+    const c = state.beh.cam;
+    return {
+      x: (sx - rect.width * 0.5 - c.x) / c.scale,
+      y: (sy - rect.height * 0.5 - c.y) / c.scale
+    };
+  }
+
+  function findBehNodeAt(sx, sy) {
+    const w = screenToWorld(sx, sy);
+    const nodes = state.beh.nodes;
+    const pad = 5 / Math.max(0.4, state.beh.cam.scale);
+    for (let i = nodes.length - 1; i >= 0; i--) {
+      const n = nodes[i];
+      const dx = w.x - n.x;
+      const dy = w.y - n.y;
+      const r = n.radius + pad;
+      if (dx * dx + dy * dy <= r * r) return n;
+    }
+    return null;
+  }
+
+  function drawHexPath(ctx, x, y, r) {
+    ctx.beginPath();
+    for (let i = 0; i < 6; i++) {
+      const ang = (Math.PI / 3) * i - Math.PI / 6;
+      const px = x + r * Math.cos(ang);
+      const py = y + r * Math.sin(ang);
+      if (i === 0) ctx.moveTo(px, py);
+      else ctx.lineTo(px, py);
+    }
+    ctx.closePath();
+  }
+
+  function drawArrowHead(ctx, tipX, tipY, angle, size, color) {
+    ctx.save();
+    ctx.translate(tipX, tipY);
+    ctx.rotate(angle);
+    ctx.beginPath();
+    ctx.moveTo(0, 0);
+    ctx.lineTo(-size, -size * 0.48);
+    ctx.lineTo(-size * 0.72, 0);
+    ctx.lineTo(-size, size * 0.48);
+    ctx.closePath();
+    ctx.fillStyle = color;
+    ctx.fill();
+    ctx.restore();
+  }
+
+  function evalQuadBezier(p0x, p0y, cx, cy, p1x, p1y, t) {
+    const u = 1 - t;
+    return {
+      x: u * u * p0x + 2 * u * t * cx + t * t * p1x,
+      y: u * u * p0y + 2 * u * t * cy + t * t * p1y,
+      dx: 2 * u * (cx - p0x) + 2 * t * (p1x - cx),
+      dy: 2 * u * (cy - p0y) + 2 * t * (p1y - cy)
+    };
+  }
+
+  function drawBehCanvas(nowMs) {
+    const canvas = document.getElementById("behCanvas");
+    const stage = document.getElementById("behStage");
+    if (!canvas || !stage) return;
+    const ctx = canvas.getContext("2d");
+    const rect = stage.getBoundingClientRect();
+    const dpr = window.devicePixelRatio || 1;
+    const vw = rect.width;
+    const vh = rect.height;
+
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, vw, vh);
+
+    const b = state.beh;
+    if (!b.nodes.length) return;
+
+    // Build selected 1-hop neighborhood set
+    const selId = b.selectedId;
+    let activeNeighbors = null;
+    if (selId && b.nodeMap.has(selId)) {
+      activeNeighbors = new Set([selId]);
+      for (let i = 0; i < b.links.length; i++) {
+        const l = b.links[i];
+        if (l.source === selId) activeNeighbors.add(l.target);
+        if (l.target === selId) activeNeighbors.add(l.source);
+      }
+    }
+
+    // Track pair multiplicity for clean curve separation
+    const pairCounts = new Map();
+    const pairSeen = new Map();
+    for (let i = 0; i < b.links.length; i++) {
+      const l = b.links[i];
+      const key = l.source < l.target ? `${l.source}|${l.target}` : `${l.target}|${l.source}`;
+      pairCounts.set(key, (pairCounts.get(key) || 0) + 1);
+    }
+
+    ctx.save();
+    ctx.translate(vw * 0.5 + b.cam.x, vh * 0.5 + b.cam.y);
+    ctx.scale(b.cam.scale, b.cam.scale);
+
+    const animPhase = (nowMs * 0.00055) % 1;
+
+    // Draw Edges
+    for (let i = 0; i < b.links.length; i++) {
+      const l = b.links[i];
+      const u = b.nodeMap.get(l.source);
+      const v = b.nodeMap.get(l.target);
+      if (!u || !v) continue;
+
+      const isAdjacent = !activeNeighbors || (l.source === selId || l.target === selId);
+      const fk = effectiveFlowKind(l);
+
+      let alpha = isAdjacent ? 0.94 : 0.14;
+      if (b.highlightSinks && !selId) {
+        const vEff = parseEffectsList(v.effects).length > 0;
+        const uEff = parseEffectsList(u.effects).length > 0;
+        if (!vEff && !uEff && fk === "CALLS") alpha = 0.18;
+      }
+      ctx.globalAlpha = alpha;
+
+      // Self-loop edge
+      if (u === v) {
+        const r = u.radius;
+        ctx.save();
+        ctx.beginPath();
+        ctx.arc(u.x, u.y - r - 10, 14, 0.25 * Math.PI, 0.75 * Math.PI, true);
+        ctx.strokeStyle = fk === "MUTATES_PARAM" ? "#10b981" : "#264036";
+        ctx.lineWidth = fk === "MUTATES_PARAM" ? 2.2 : 1.4;
+        ctx.setLineDash(fk === "MUTATES_PARAM" ? [5, 4] : []);
+        ctx.stroke();
+        ctx.restore();
+        continue;
+      }
+
+      const dx = v.x - u.x;
+      const dy = v.y - u.y;
+      const dist = Math.sqrt(dx * dx + dy * dy) || 1;
+      const ux = dx / dist;
+      const uy = dy / dist;
+      const nx = -uy;
+      const ny = ux;
+
+      const pairKey = l.source < l.target ? `${l.source}|${l.target}` : `${l.target}|${l.source}`;
+      const multi = pairCounts.get(pairKey) || 1;
+      const seenIdx = pairSeen.get(pairKey) || 0;
+      pairSeen.set(pairKey, seenIdx + 1);
+      const curveSign = l.source < l.target ? 1 : -1;
+      const bend = multi > 1 ? ((seenIdx - (multi - 1) * 0.5) * 28 * curveSign) : 0;
+
+      const p0x = u.x + ux * (u.radius + 2);
+      const p0y = u.y + uy * (u.radius + 2);
+      const p1x = v.x - ux * (v.radius + 5);
+      const p1y = v.y - uy * (v.radius + 5);
+      const cx = (p0x + p1x) * 0.5 + nx * bend;
+      const cy = (p0y + p1y) * 0.5 + ny * bend;
+
+      const endAng = Math.atan2(p1y - cy, p1x - cx);
+      let labelText = "";
+      let labelColor = "#7c968b";
+
+      ctx.save();
+      if (fk === "XML_MAPS_TO") {
+        // Bright emerald double-line
+        const off = 2.4;
+        ctx.strokeStyle = "#34d399";
+        ctx.lineWidth = 1.6;
+        ctx.setLineDash([]);
+        for (const sgn of [-1, 1]) {
+          ctx.beginPath();
+          ctx.moveTo(p0x + nx * off * sgn, p0y + ny * off * sgn);
+          ctx.quadraticCurveTo(cx + nx * off * sgn, cy + ny * off * sgn, p1x + nx * off * sgn, p1y + ny * off * sgn);
+          ctx.stroke();
+        }
+        drawArrowHead(ctx, p1x, p1y, endAng, 8.5, "#34d399");
+        labelText = "XML_MAPS_TO";
+        labelColor = "#34d399";
+      } else if (fk === "MUTATES_PARAM") {
+        // Thick emerald dashed line with animated moving dots
+        ctx.strokeStyle = "#10b981";
+        ctx.lineWidth = 2.6;
+        ctx.setLineDash([7, 5]);
+        ctx.beginPath();
+        ctx.moveTo(p0x, p0y);
+        ctx.quadraticCurveTo(cx, cy, p1x, p1y);
+        ctx.stroke();
+        ctx.setLineDash([]);
+
+        for (let d = 0; d < 3; d++) {
+          const t = (animPhase + d / 3) % 1;
+          const pt = evalQuadBezier(p0x, p0y, cx, cy, p1x, p1y, t);
+          ctx.beginPath();
+          ctx.arc(pt.x, pt.y, 3.2, 0, Math.PI * 2);
+          ctx.fillStyle = "#34d399";
+          ctx.fill();
+        }
+        drawArrowHead(ctx, p1x, p1y, endAng, 8.5, "#10b981");
+        labelText = l.flow_meta ? `mutates ${l.flow_meta}` : "mutates param";
+        labelColor = "#34d399";
+      } else if (fk === "TRANSFORMS_TO") {
+        // Solid cyan/teal arrow
+        ctx.strokeStyle = "#06b6d4";
+        ctx.lineWidth = 2.1;
+        ctx.setLineDash([]);
+        ctx.beginPath();
+        ctx.moveTo(p0x, p0y);
+        ctx.quadraticCurveTo(cx, cy, p1x, p1y);
+        ctx.stroke();
+        drawArrowHead(ctx, p1x, p1y, endAng, 8, "#06b6d4");
+        labelText = l.flow_meta || v.transforms || "transforms";
+        labelColor = "#67e8f9";
+      } else if (fk === "WRITES_FIELD") {
+        // Dotted amber arrow
+        ctx.strokeStyle = "#f59e0b";
+        ctx.lineWidth = 1.9;
+        ctx.setLineDash([2, 4]);
+        ctx.beginPath();
+        ctx.moveTo(p0x, p0y);
+        ctx.quadraticCurveTo(cx, cy, p1x, p1y);
+        ctx.stroke();
+        ctx.setLineDash([]);
+        drawArrowHead(ctx, p1x, p1y, endAng, 7.5, "#f59e0b");
+        labelText = "writes";
+        labelColor = "#fcd34d";
+      } else {
+        // Plain CALLS or structural inheritance
+        const isStruct = fk === "IMPLEMENTS" || fk === "EXTENDS";
+        ctx.strokeStyle = isStruct ? "#2f6b55" : "#264036";
+        ctx.lineWidth = isStruct ? 1.6 : 1.3;
+        ctx.setLineDash(isStruct ? [4, 3] : []);
+        ctx.beginPath();
+        ctx.moveTo(p0x, p0y);
+        ctx.quadraticCurveTo(cx, cy, p1x, p1y);
+        ctx.stroke();
+        ctx.setLineDash([]);
+        drawArrowHead(ctx, p1x, p1y, endAng, 6.5, isStruct ? "#34d399" : "#3a6152");
+        if (isAdjacent && (selId === l.source || selId === l.target || b.hoverId === l.source || b.hoverId === l.target)) {
+          labelText = fk;
+        }
+      }
+
+      if (labelText && b.cam.scale >= 0.45) {
+        const mid = evalQuadBezier(p0x, p0y, cx, cy, p1x, p1y, 0.5);
+        ctx.font = "9.5px ui-monospace, Consolas, monospace";
+        const tw = ctx.measureText(labelText).width;
+        ctx.fillStyle = "rgba(10, 15, 13, 0.88)";
+        ctx.fillRect(mid.x - tw * 0.5 - 4, mid.y - 7, tw + 8, 13);
+        ctx.fillStyle = labelColor;
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillText(labelText, mid.x, mid.y);
+      }
+      ctx.restore();
+    }
+
+    // Draw Nodes
+    for (let i = 0; i < b.nodes.length; i++) {
+      const n = b.nodes[i];
+      const isSelected = n.id === selId;
+      const isHovered = n.id === b.hoverId;
+      const isRoot = n.id === b.rootId;
+      const inNeighborhood = !activeNeighbors || activeNeighbors.has(n.id);
+      const effs = parseEffectsList(n.effects);
+      const hasEffects = effs.length > 0;
+
+      let nodeAlpha = inNeighborhood ? 1.0 : 0.16;
+      if (b.highlightSinks && !selId && !hasEffects && !n.is_entrypoint) {
+        nodeAlpha = 0.28;
+      }
+      ctx.save();
+      ctx.globalAlpha = nodeAlpha;
+
+      const r = n.radius;
+
+      // Highlight I/O Sinks glow
+      if (b.highlightSinks && hasEffects) {
+        const glowColor = effectBadgeColor(effs);
+        ctx.beginPath();
+        ctx.arc(n.x, n.y, r + 9, 0, Math.PI * 2);
+        ctx.fillStyle = glowColor === "#ef4444" ? "rgba(239, 68, 68, 0.18)" : "rgba(245, 158, 11, 0.18)";
+        ctx.fill();
+      }
+
+      // Outer badge ring for effects (amber / coral)
+      if (hasEffects) {
+        const hasDirect = effs.some(e => !e.startsWith("~"));
+        const ringColor = effectBadgeColor(effs);
+        ctx.save();
+        if (n.is_entrypoint) {
+          drawHexPath(ctx, n.x, n.y, r + 5);
+        } else {
+          ctx.beginPath();
+          ctx.arc(n.x, n.y, r + 4.5, 0, Math.PI * 2);
+        }
+        ctx.strokeStyle = ringColor;
+        ctx.lineWidth = 2.2;
+        if (!hasDirect) ctx.setLineDash([4, 3]);
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      // Selection / hover halo
+      if (isSelected || isHovered) {
+        ctx.beginPath();
+        ctx.arc(n.x, n.y, r + 7.5, 0, Math.PI * 2);
+        ctx.strokeStyle = isSelected ? "#34d399" : "rgba(52, 211, 153, 0.45)";
+        ctx.lineWidth = isSelected ? 2 : 1.4;
+        ctx.stroke();
+      }
+
+      // Node shape: Hexagon for is_entrypoint, circle for others
+      if (n.is_entrypoint) {
+        drawHexPath(ctx, n.x, n.y, r);
+      } else {
+        ctx.beginPath();
+        ctx.arc(n.x, n.y, r, 0, Math.PI * 2);
+      }
+
+      const fillMap = {
+        field: "#1c1812",
+        xml_endpoint: "#0f231b",
+        xml_listener: "#0f231b",
+        interface: "#101f21",
+        external: "#111615"
+      };
+      ctx.fillStyle = fillMap[n.kind] || "#111a16";
+      ctx.fill();
+
+      let strokeColor = "#2c4c3f";
+      let lineW = 1.6;
+      if (n.is_entrypoint) {
+        strokeColor = "#34d399";
+        lineW = 2.6;
+      } else if (isRoot) {
+        strokeColor = "#10b981";
+        lineW = 2.4;
+      } else if (n.transforms) {
+        strokeColor = "#06b6d4";
+        lineW = 2.0;
+      } else if (n.kind === "field") {
+        strokeColor = "#f59e0b";
+        lineW = 1.7;
+      }
+      ctx.strokeStyle = strokeColor;
+      ctx.lineWidth = lineW;
+      ctx.stroke();
+
+      // Pinned indicator dot
+      if (n.pinned) {
+        ctx.beginPath();
+        ctx.arc(n.x + r * 0.7, n.y - r * 0.7, 3.5, 0, Math.PI * 2);
+        ctx.fillStyle = "#34d399";
+        ctx.fill();
+        ctx.strokeStyle = "#0a0f0d";
+        ctx.lineWidth = 1;
+        ctx.stroke();
+      }
+
+      // Short kind glyph inside node
+      const glyph = n.is_entrypoint ? "EP"
+        : n.kind === "method" ? "fn"
+        : n.kind === "constructor" ? "ct"
+        : n.kind === "field" ? "fld"
+        : n.kind === "interface" ? "if"
+        : n.kind === "class" ? "cls"
+        : n.kind === "external" ? "ext"
+        : "sym";
+      ctx.fillStyle = n.is_entrypoint ? "#34d399" : "#7c968b";
+      ctx.font = "bold 9.5px ui-monospace, Consolas, monospace";
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillText(glyph, n.x, n.y);
+
+      // Node short_name label below node
+      if (b.cam.scale >= 0.35) {
+        const lbl = trunc(n.short_name || n.id, 26);
+        ctx.font = isSelected || isRoot
+          ? "bold 11px ui-monospace, Consolas, monospace"
+          : "10.5px ui-monospace, Consolas, monospace";
+        const tw = ctx.measureText(lbl).width;
+        const ly = n.y + r + 12;
+        ctx.fillStyle = "rgba(10, 15, 13, 0.84)";
+        ctx.fillRect(n.x - tw * 0.5 - 4, ly - 7, tw + 8, 14);
+        ctx.fillStyle = isSelected || isRoot ? "#ecfdf5" : "#e3ede8";
+        ctx.fillText(lbl, n.x, ly);
+      }
+
+      // Effects mini pill label above node
+      if (hasEffects && b.cam.scale >= 0.45) {
+        const effTag = trunc(effs.slice(0, 2).join(","), 18);
+        const pillColor = effectBadgeColor(effs);
+        ctx.font = "bold 9px ui-monospace, Consolas, monospace";
+        const pw = ctx.measureText(effTag).width + 10;
+        const py = n.y - r - 13;
+        ctx.fillStyle = "rgba(17, 26, 22, 0.95)";
+        ctx.strokeStyle = pillColor;
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.roundRect(n.x - pw * 0.5, py - 7, pw, 14, 7);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = pillColor === "#ef4444" ? "#fca5a5" : "#fcd34d";
+        ctx.fillText(effTag, n.x, py);
+      }
+
+      ctx.restore();
+    }
+
+    ctx.restore();
+    ctx.globalAlpha = 1;
+  }
+
+  function fitBehCamera() {
+    const b = state.beh;
+    const stage = document.getElementById("behStage");
+    if (!b.nodes.length || !stage) return;
+    const rect = stage.getBoundingClientRect();
+    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+    b.nodes.forEach(n => {
+      if (n.x - 40 < minX) minX = n.x - 40;
+      if (n.y - 40 < minY) minY = n.y - 40;
+      if (n.x + 40 > maxX) maxX = n.x + 40;
+      if (n.y + 40 > maxY) maxY = n.y + 40;
+    });
+    const gw = Math.max(120, maxX - minX);
+    const gh = Math.max(120, maxY - minY);
+    const scale = Math.min(2.0, Math.max(0.25, Math.min((rect.width - 80) / gw, (rect.height - 80) / gh)));
+    const cx = (minX + maxX) * 0.5;
+    const cy = (minY + maxY) * 0.5;
+    b.cam.scale = scale;
+    b.cam.x = -cx * scale;
+    b.cam.y = -cy * scale;
+  }
+
+  // Canvas pointer interactions
+  const behCanvas = document.getElementById("behCanvas");
+  behCanvas.addEventListener("pointerdown", e => {
+    const rect = behCanvas.getBoundingClientRect();
+    const sx = e.clientX - rect.left;
+    const sy = e.clientY - rect.top;
+    const b = state.beh;
+    b.downPos = { x: sx, y: sy };
+    b.lastPointer = { x: sx, y: sy };
+    b.dragMoved = false;
+
+    const hit = findBehNodeAt(sx, sy);
+    if (hit) {
+      b.dragNode = hit;
+      behCanvas.setPointerCapture(e.pointerId);
+      behCanvas.style.cursor = "grabbing";
+    } else {
+      b.panning = true;
+      behCanvas.setPointerCapture(e.pointerId);
+      behCanvas.style.cursor = "grabbing";
+    }
+  });
+
+  behCanvas.addEventListener("pointermove", e => {
+    const rect = behCanvas.getBoundingClientRect();
+    const sx = e.clientX - rect.left;
+    const sy = e.clientY - rect.top;
+    const b = state.beh;
+    const dx = sx - b.lastPointer.x;
+    const dy = sy - b.lastPointer.y;
+    b.lastPointer = { x: sx, y: sy };
+
+    const totalDist = Math.hypot(sx - b.downPos.x, sy - b.downPos.y);
+    if (totalDist > 3) b.dragMoved = true;
+
+    if (b.dragNode) {
+      const w = screenToWorld(sx, sy);
+      b.dragNode.x = w.x;
+      b.dragNode.y = w.y;
+      b.dragNode.vx = 0;
+      b.dragNode.vy = 0;
+      if (b.dragMoved) {
+        b.dragNode.pinned = true;
+        b.alpha = Math.max(b.alpha, 0.25);
+      }
+      return;
+    }
+
+    if (b.panning) {
+      b.cam.x += dx;
+      b.cam.y += dy;
+      return;
+    }
+
+    const hit = findBehNodeAt(sx, sy);
+    b.hoverId = hit ? hit.id : null;
+    behCanvas.style.cursor = hit ? "pointer" : "grab";
+  });
+
+  behCanvas.addEventListener("pointerup", e => {
+    const rect = behCanvas.getBoundingClientRect();
+    const sx = e.clientX - rect.left;
+    const sy = e.clientY - rect.top;
+    const b = state.beh;
+    const wasDraggingNode = b.dragNode;
+    b.dragNode = null;
+    b.panning = false;
+    try { behCanvas.releasePointerCapture(e.pointerId); } catch (_) {}
+
+    const hoverHit = findBehNodeAt(sx, sy);
+    behCanvas.style.cursor = hoverHit ? "pointer" : "grab";
+
+    if (!b.dragMoved) {
+      if (wasDraggingNode) {
+        b.selectedId = wasDraggingNode.id;
+        inspectSymbol(wasDraggingNode.fqn, wasDraggingNode);
+      } else if (!hoverHit) {
+        b.selectedId = null;
+      }
+    }
+  });
+
+  behCanvas.addEventListener("dblclick", e => {
+    const rect = behCanvas.getBoundingClientRect();
+    const sx = e.clientX - rect.left;
+    const sy = e.clientY - rect.top;
+    const hit = findBehNodeAt(sx, sy);
+    if (!hit) return;
+    if (hit.pinned) {
+      hit.pinned = false;
+      state.beh.alpha = Math.max(state.beh.alpha, 0.35);
+    }
+    state.beh.selectedId = hit.id;
+    expandBehavioralNode(hit.id).catch(err => console.error(err));
+  });
+
+  behCanvas.addEventListener("wheel", e => {
+    e.preventDefault();
+    const rect = behCanvas.getBoundingClientRect();
+    const sx = e.clientX - rect.left;
+    const sy = e.clientY - rect.top;
+    const b = state.beh;
+    const factor = e.deltaY < 0 ? 1.12 : 0.89;
+    const oldScale = b.cam.scale;
+    const newScale = Math.min(4.0, Math.max(0.18, oldScale * factor));
+    const ratio = newScale / oldScale;
+    const cx = sx - rect.width * 0.5;
+    const cy = sy - rect.height * 0.5;
+    b.cam.x = cx - (cx - b.cam.x) * ratio;
+    b.cam.y = cy - (cy - b.cam.y) * ratio;
+    b.cam.scale = newScale;
+  }, { passive: false });
+
+  // =========================================================================
+  // 3. Neo4j-Style Right Inspector Drawer
+  // =========================================================================
+  async function inspectSymbol(fqn, graphNodeOverride) {
+    if (!state.repoHash || !fqn) return;
+    state.inspNode = graphNodeOverride || state.beh.nodeMap.get(fqn) || null;
+    try {
+      const params = new URLSearchParams({
+        repo: state.repoHash, fqn, callees: "true", skeleton: "true"
+      });
+      state.inspData = await api(`/api/symbol?${params.toString()}`);
+    } catch (_) {
+      state.inspData = { slices: [], skeleton: null };
+    }
     renderInspector();
   }
 
   function renderInspector() {
     const data = state.inspData;
+    const gNode = state.inspNode;
+    const slice = data && data.slices && data.slices.length ? data.slices[0] : null;
+    const skel = data ? data.skeleton : null;
+
     const fqnEl = document.getElementById("inspFqn");
     const locEl = document.getElementById("inspLoc");
     const redEl = document.getElementById("inspReduction");
     const codeEl = document.getElementById("inspCode");
     const calEl = document.getElementById("inspCallees");
+    const ideaLink = document.getElementById("ideaOpenLink");
+    const behPanel = document.getElementById("inspBehaviorPanel");
+    const metaTagsEl = document.getElementById("inspMetaTags");
+    const edgesSec = document.getElementById("inspEdgesSection");
 
-    if (!data || !data.slices || !data.slices.length) {
+    if (!slice && !gNode) {
       fqnEl.textContent = "Symbol not found";
       locEl.textContent = "-";
       redEl.textContent = "-";
+      ideaLink.style.display = "none";
+      behPanel.style.display = "none";
+      edgesSec.style.display = "none";
       codeEl.textContent = "// No source slice available.";
       calEl.innerHTML = "";
       return;
     }
 
-    const slice = data.slices[0];
-    const skel = data.skeleton;
-    fqnEl.innerHTML = `${esc(slice.fqn)} ${slice.is_dirty ? "<span class='dirty-tag'>[dirty]</span>" : ""}`;
-    locEl.textContent = `${slice.rel_path}:${slice.start_line}..${slice.end_line} (${slice.kind})`;
+    const displayFqn = (gNode && gNode.fqn) || (slice && slice.fqn) || "";
+    const displayKind = (gNode && gNode.kind) || (slice && slice.kind) || "-";
+    const relPath = (slice && slice.rel_path) || (gNode && gNode.rel_path) || "";
+    const startLine = (slice && slice.start_line) || (gNode && gNode.start_line) || 0;
+    const endLine = (slice && slice.end_line) || startLine;
+
+    const dirtyBadge = slice && slice.is_dirty ? " <span class='dirty-tag'>[dirty]</span>" : "";
+    const entryBadge = gNode && gNode.is_entrypoint ? " <span class='tag-pill entrypoint'>ENTRYPOINT</span>" : "";
+    fqnEl.innerHTML = `${esc(displayFqn)}${dirtyBadge}${entryBadge}`;
+    locEl.textContent = relPath
+      ? `${relPath}:${startLine}${endLine > startLine ? `..${endLine}` : ""} (${displayKind})`
+      : `${displayKind} (external / unresolved target)`;
+
+    if (relPath && state.repoRootPath) {
+      const absFile = joinAbsPath(state.repoRootPath, relPath);
+      ideaLink.href = `idea://open?file=${encodeURIComponent(absFile)}&line=${startLine || 1}`;
+      ideaLink.style.display = "inline-flex";
+    } else {
+      ideaLink.style.display = "none";
+    }
+
+    // Behavioral metrics & tags
+    const fanIn = (gNode && gNode.fan_in !== undefined) ? gNode.fan_in : (slice && slice.fan_in ? slice.fan_in : 0);
+    const fanOut = (gNode && gNode.fan_out !== undefined) ? gNode.fan_out : (slice && slice.fan_out ? slice.fan_out : 0);
+    const effectsRaw = (gNode && gNode.effects) || (slice && slice.effects) || "";
+    const mutatesRaw = (gNode && gNode.mutates) || (slice && slice.mutates) || "";
+    const transformsRaw = (gNode && gNode.transforms) || (slice && slice.transforms) || "";
+
+    behPanel.style.display = "flex";
+    document.getElementById("inspFanIn").textContent = String(fanIn);
+    document.getElementById("inspFanOut").textContent = String(fanOut);
+    document.getElementById("inspKindVal").textContent = displayKind;
+
+    const tagsHtml = [];
+    const effs = parseEffectsList(effectsRaw);
+    if (effs.length) {
+      tagsHtml.push(`<div><div class="meta-lbl">effects (direct &amp; bubbled)</div><div class="tag-row">${
+        effs.map(e => `<span class="tag-pill ${e.startsWith("~") ? "eff-bubbled" : "eff-direct"}">${esc(e)}</span>`).join("")
+      }</div></div>`);
+    }
+    const muts = mutatesRaw.split(",").map(s => s.trim()).filter(Boolean);
+    if (muts.length) {
+      tagsHtml.push(`<div><div class="meta-lbl">mutates</div><div class="tag-row">${
+        muts.map(m => `<span class="tag-pill mutates">${esc(m)}</span>`).join("")
+      }</div></div>`);
+    }
+    if (transformsRaw) {
+      tagsHtml.push(`<div><div class="meta-lbl">transforms</div><div class="tag-row"><span class="tag-pill transforms">${esc(transformsRaw)}</span></div></div>`);
+    }
+    if (tagsHtml.length) {
+      metaTagsEl.innerHTML = tagsHtml.join("");
+      metaTagsEl.style.display = "flex";
+    } else {
+      metaTagsEl.style.display = "none";
+    }
+
+    // Incoming / Outgoing breakdown from active Behavioral Graph
+    if (gNode && state.beh.nodeMap.has(gNode.id)) {
+      const inLinks = state.beh.links.filter(l => l.target === gNode.id);
+      const outLinks = state.beh.links.filter(l => l.source === gNode.id);
+      edgesSec.style.display = "block";
+      document.getElementById("inspInHeader").textContent = `Incoming Edges (${inLinks.length})`;
+      document.getElementById("inspOutHeader").textContent = `Outgoing Edges (${outLinks.length})`;
+
+      const renderGraphLinks = (arr, isIncoming) => {
+        if (!arr.length) return "<div style='color:var(--muted);font-size:10.5px;'>None in current view.</div>";
+        return arr.map(l => {
+          const peerId = isIncoming ? l.source : l.target;
+          const fk = effectiveFlowKind(l);
+          const meta = l.flow_meta ? ` [${esc(l.flow_meta)}]` : "";
+          return `
+            <div class="callee-item beh-peer-item" data-peer="${esc(peerId)}">
+              <div class="callee-edge">${esc(fk)}${meta} (conf=${l.confidence})</div>
+              <div class="callee-sig">${isIncoming ? "<-" : "->"} ${esc(peerId)}</div>
+            </div>
+          `;
+        }).join("");
+      };
+      document.getElementById("inspInEdges").innerHTML = renderGraphLinks(inLinks, true);
+      document.getElementById("inspOutEdges").innerHTML = renderGraphLinks(outLinks, false);
+      edgesSec.querySelectorAll(".beh-peer-item").forEach(el => {
+        el.addEventListener("click", () => {
+          const peer = state.beh.nodeMap.get(el.dataset.peer);
+          if (peer) {
+            state.beh.selectedId = peer.id;
+            inspectSymbol(peer.fqn, peer);
+          }
+        });
+      });
+    } else {
+      edgesSec.style.display = "none";
+    }
+
+    // Source / Skeleton code box
+    if (!slice) {
+      codeEl.textContent = "// External or non-indexed target (no local source slice).";
+      redEl.textContent = "external";
+      calEl.innerHTML = "<div style='color:var(--muted)'>No outgoing edges.</div>";
+      return;
+    }
 
     if (state.inspMode === "skeleton" && skel) {
       codeEl.textContent = skel.skeleton_text;
@@ -771,12 +2106,15 @@
       `).join("");
       calEl.querySelectorAll(".callee-item").forEach(el => {
         el.addEventListener("click", () => {
-          if (el.dataset.fqn) selectAndTrace(el.dataset.fqn);
+          if (el.dataset.fqn) selectAndExplore(el.dataset.fqn);
         });
       });
     }
   }
 
+  // =========================================================================
+  // 4. Telemetry & Logs (Preserved)
+  // =========================================================================
   function renderTelemetry(t) {
     if (!t) return;
     document.getElementById("kRawTok").textContent = t.total_raw_tokens.toLocaleString();
@@ -791,21 +2129,21 @@
       chart.innerHTML = "<div style='color:var(--muted)'>No telemetry recorded yet. Run queries or index operations.</div>";
     } else {
       const maxTok = Math.max(10, ...tools.map(x => Math.max(x.total_raw_tokens, x.total_served_tokens)));
-      const w = 680, h = 210, padL = 55, padB = 34, plotW = w - 80, plotH = h - 55;
+      const w = 680, h = 210, padL = 55, plotW = w - 80, plotH = h - 55;
       const groupW = plotW / tools.length;
       let svg = `<svg viewBox="0 0 ${w} ${h}" width="100%" height="${h}">`;
-      svg += `<line x1="${padL}" y1="15" x2="${padL}" y2="${15 + plotH}" stroke="#1f2b24" />`;
-      svg += `<line x1="${padL}" y1="${15 + plotH}" x2="${w - 20}" y2="${15 + plotH}" stroke="#1f2b24" />`;
+      svg += `<line x1="${padL}" y1="15" x2="${padL}" y2="${15 + plotH}" stroke="#1e2e27" />`;
+      svg += `<line x1="${padL}" y1="${15 + plotH}" x2="${w - 20}" y2="${15 + plotH}" stroke="#1e2e27" />`;
       tools.forEach((tool, i) => {
         const gx = padL + i * groupW + groupW * 0.18;
         const bw = Math.min(28, groupW * 0.28);
         const rh = (tool.total_raw_tokens / maxTok) * plotH;
         const sh = (tool.total_served_tokens / maxTok) * plotH;
         const baseY = 15 + plotH;
-        svg += `<rect x="${gx}" y="${baseY - rh}" width="${bw}" height="${Math.max(2, rh)}" fill="#238636" rx="2" />`;
-        svg += `<rect x="${gx + bw + 4}" y="${baseY - sh}" width="${bw}" height="${Math.max(2, sh)}" fill="#3ddc84" rx="2" />`;
-        svg += `<text x="${gx + bw}" y="${baseY + 15}" text-anchor="middle" fill="#e3ede6" font-size="10">${esc(tool.event_type)}</text>`;
-        svg += `<text x="${gx + bw}" y="${baseY + 27}" text-anchor="middle" fill="#7f9487" font-size="9">-${tool.reduction_pct.toFixed(0)}%</text>`;
+        svg += `<rect x="${gx}" y="${baseY - rh}" width="${bw}" height="${Math.max(2, rh)}" fill="#059669" rx="2" />`;
+        svg += `<rect x="${gx + bw + 4}" y="${baseY - sh}" width="${bw}" height="${Math.max(2, sh)}" fill="#34d399" rx="2" />`;
+        svg += `<text x="${gx + bw}" y="${baseY + 15}" text-anchor="middle" fill="#e3ede8" font-size="10">${esc(tool.event_type)}</text>`;
+        svg += `<text x="${gx + bw}" y="${baseY + 27}" text-anchor="middle" fill="#7c968b" font-size="9">-${tool.reduction_pct.toFixed(0)}%</text>`;
       });
       svg += "</svg>";
       chart.innerHTML = svg;
@@ -857,27 +2195,16 @@
     `).join("");
   }
 
-  function switchView(viewName) {
-    state.activeView = viewName;
-    document.querySelectorAll(".tab").forEach(btn => {
-      btn.classList.toggle("active", btn.dataset.view === viewName);
-    });
-    document.querySelectorAll(".view").forEach(sec => {
-      sec.classList.toggle("active", sec.id === `view-${viewName}`);
-    });
-    refreshActiveView();
-  }
-
-  async function refreshActiveView() {
-    if (state.activeView === "telemetry") await loadStats();
-    if (state.activeView === "logs") await loadLogs();
-  }
-
-  // Event wiring
+  // =========================================================================
+  // 5. Event Wiring
+  // =========================================================================
   document.getElementById("repoSelect").addEventListener("change", e => {
     state.repoHash = e.target.value;
     refreshRepoContext();
   });
+
+  document.getElementById("modeSwimlaneBtn").addEventListener("click", () => switchGraphMode("swimlane"));
+  document.getElementById("modeBehavioralBtn").addEventListener("click", () => switchGraphMode("behavioral"));
 
   document.querySelectorAll(".tab").forEach(btn => {
     btn.addEventListener("click", () => switchView(btn.dataset.view));
@@ -900,6 +2227,7 @@
     });
   });
 
+  // Swimlane controls
   document.getElementById("traceRefreshBtn").addEventListener("click", () => {
     if (state.traceSeed) runTrace(state.traceSeed);
   });
@@ -910,6 +2238,71 @@
     if (state.traceSeed) runTrace(state.traceSeed);
   });
 
+  // Behavioral graph toolbar controls
+  document.querySelectorAll("#behHopsGroup .seg-btn").forEach(btn => {
+    btn.addEventListener("click", () => {
+      document.querySelectorAll("#behHopsGroup .seg-btn").forEach(x => x.classList.remove("active"));
+      btn.classList.add("active");
+      state.beh.hops = Number(btn.dataset.hops);
+      if (state.traceSeed) loadBehavioralGraph(state.traceSeed);
+    });
+  });
+
+  document.querySelectorAll("#behDirGroup .seg-btn").forEach(btn => {
+    btn.addEventListener("click", () => {
+      document.querySelectorAll("#behDirGroup .seg-btn").forEach(x => x.classList.remove("active"));
+      btn.classList.add("active");
+      state.beh.direction = btn.dataset.dir;
+      if (state.traceSeed) loadBehavioralGraph(state.traceSeed);
+    });
+  });
+
+  document.getElementById("chipOnlyBehavioral").addEventListener("click", e => {
+    state.beh.onlyBehavioral = !state.beh.onlyBehavioral;
+    e.target.classList.toggle("active", state.beh.onlyBehavioral);
+    if (state.traceSeed) loadBehavioralGraph(state.traceSeed);
+  });
+
+  document.getElementById("chipHighlightSinks").addEventListener("click", e => {
+    state.beh.highlightSinks = !state.beh.highlightSinks;
+    e.target.classList.toggle("active", state.beh.highlightSinks);
+  });
+
+  document.getElementById("chipBubbleEffects").addEventListener("click", e => {
+    state.beh.bubbleEffects = !state.beh.bubbleEffects;
+    e.target.classList.toggle("active", state.beh.bubbleEffects);
+    if (state.traceSeed) loadBehavioralGraph(state.traceSeed);
+  });
+
+  document.getElementById("btnUnpinAll").addEventListener("click", () => {
+    state.beh.nodes.forEach(n => { n.pinned = false; });
+    state.beh.alpha = Math.max(state.beh.alpha, 0.55);
+  });
+
+  document.getElementById("btnResetLayout").addEventListener("click", () => {
+    state.beh.nodes.forEach((n, idx) => {
+      n.pinned = false;
+      const isRoot = n.id === state.beh.rootId;
+      const ang = (idx / Math.max(1, state.beh.nodes.length)) * Math.PI * 2;
+      const r = isRoot ? 0 : (75 + Math.sqrt(idx + 1) * 45);
+      n.x = isRoot ? 0 : Math.cos(ang) * r;
+      n.y = isRoot ? 0 : Math.sin(ang) * r;
+      n.vx = 0;
+      n.vy = 0;
+    });
+    state.beh.cam = { x: 0, y: 0, scale: 1 };
+    state.beh.alpha = 1.0;
+  });
+
+  document.getElementById("btnZoomIn").addEventListener("click", () => {
+    state.beh.cam.scale = Math.min(4.0, state.beh.cam.scale * 1.2);
+  });
+  document.getElementById("btnZoomOut").addEventListener("click", () => {
+    state.beh.cam.scale = Math.max(0.18, state.beh.cam.scale * 0.82);
+  });
+  document.getElementById("btnZoomFit").addEventListener("click", fitBehCamera);
+
+  // Inspector slice/skeleton toggle
   document.getElementById("modeSliceBtn").addEventListener("click", () => {
     state.inspMode = "slice";
     document.getElementById("modeSliceBtn").classList.add("active");
@@ -923,6 +2316,7 @@
     renderInspector();
   });
 
+  // Logs controls
   document.querySelectorAll("#logSourcePills .pill").forEach(p => {
     p.addEventListener("click", () => {
       document.querySelectorAll("#logSourcePills .pill").forEach(x => x.classList.remove("active"));
@@ -951,7 +2345,7 @@
     }
   });
 
-  // Keyboard shortcuts: / focuses search, Up/Down navigates results, Enter traces selected
+  // Keyboard shortcuts: / focuses search, Up/Down navigates results, Enter explores selected
   document.addEventListener("keydown", e => {
     const activeEl = document.activeElement;
     const isInput = activeEl && (activeEl.tagName === "INPUT" || activeEl.tagName === "TEXTAREA");
@@ -974,8 +2368,12 @@
     } else if (e.key === "Enter" && activeEl && (activeEl.id === "searchInput" || !isInput)) {
       e.preventDefault();
       const hit = state.hits[state.selectedIdx];
-      if (hit) selectAndTrace(hit.fqn);
+      if (hit) selectAndExplore(hit.fqn);
     }
+  });
+
+  window.addEventListener("resize", () => {
+    if (state.activeView === "behavioral") resizeBehCanvas();
   });
 
   loadRepos().catch(err => console.error("faggio UI init failed:", err));
